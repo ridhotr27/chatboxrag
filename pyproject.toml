@@ -1,0 +1,84 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "chatboxrag"
+dynamic = ["version"]
+description = "Ask questions about your PDFs with a local LLM (Ollama) and RAG."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Ridho Trivonanda" }]
+keywords = ["rag", "pdf", "llm", "ollama", "chroma", "langchain"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+dependencies = [
+    "langchain-core>=1.9",
+    "langchain-text-splitters>=1.2",
+    "langgraph>=1.2",
+    "langsmith>=0.16.10",
+    "chromadb>=1.5.9",
+    "langchain-ollama>=1.2",
+    "pypdf>=7.3",
+    "numpy>=2.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.2",
+    "ruff>=0.17",
+    "mypy>=2.4",
+    "build>=1.6",
+]
+
+[tool.hatch.version]
+path = "src/chatboxrag/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/chatboxrag"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/chatboxrag", "tests", "docs", "README.md", "LICENSE"]
+exclude = ["tests/data/private"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers -m 'not ollama'"
+markers = [
+    "ollama: needs a running Ollama server with the models installed (run manually: pytest -m ollama)",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.format]
+# Docs contain hand-formatted Python snippets (e.g. SPEC §7); keep them as written.
+exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "T20", "D"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["T20", "D"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["src"]

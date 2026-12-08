@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# Tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets
+.env
+.env.*
+
+# Index data and exports (may contain document text)
+chroma/
+*.chroma/
+chroma_db/
+*.sqlite3
+index.json
+*.rag
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# Private test PDFs (only shareable samples belong in tests/data/)
+tests/data/private/
+
+# Private planning files
+Rencana Implementasi ChatboxRAG.xlsx
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
