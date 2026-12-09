@@ -17,7 +17,15 @@ from typing import BinaryIO
 
 from chatboxrag import formats
 from chatboxrag.errors import ConfigError, IndexExistsError, IndexFormatError
-from chatboxrag.formats import DATA_MEMBERS, FOLDER_META, FORMAT_NAME, IndexData, Limits
+from chatboxrag.export import inspect_rag
+from chatboxrag.formats import (
+    DATA_MEMBERS,
+    FOLDER_META,
+    FORMAT_NAME,
+    KNOWN_NAMES,
+    IndexData,
+    Limits,
+)
 from chatboxrag.types import IndexSummary
 
 
@@ -89,14 +97,22 @@ def write_folder(target: str | Path, data: IndexData, overwrite: bool = False) -
             f"{target} exists but is not a folder made by save() (it has no index.json of "
             "ours), so it will not be replaced. Choose another path."
         )
+    if exists:
+        others = sorted(p.name for p in target.iterdir() if p.name not in KNOWN_NAMES)
+        if others:
+            raise ConfigError(
+                f"{target} holds {len(others)} other file(s) besides the save "
+                f"({', '.join(others[:3])}{', ...' if len(others) > 3 else ''}); replacing the "
+                "save would delete them. Move them away or choose another path."
+            )
     parent = target.parent
     parent.mkdir(parents=True, exist_ok=True)
-    tmp = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=parent))
+    tmp = Path(tempfile.mkdtemp(prefix=".chatboxrag-save-", dir=parent))
     try:
         for name, payload in formats.encode(data, FOLDER_META):
             _write_member(tmp / name, payload)
         if exists:
-            backup = parent / f".{target.name}.old-{uuid.uuid4().hex}"
+            backup = parent / f".chatboxrag-old-{uuid.uuid4().hex}"
             os.rename(target, backup)
             try:
                 os.rename(tmp, target)
@@ -106,6 +122,7 @@ def write_folder(target: str | Path, data: IndexData, overwrite: bool = False) -
             shutil.rmtree(backup, ignore_errors=True)
         else:
             os.rename(tmp, target)
+        formats.fsync_directory(parent)
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
@@ -146,13 +163,14 @@ def inspect_index(
 ) -> IndexSummary:
     """Report what a saved index contains, without loading it into an index.
 
-    Works on a folder written by ``save()``. It makes no Ollama call, does not read the
+    Works on a folder written by ``save()`` and on a ``.rag`` file written by ``export()``.
+    It makes no Ollama call, does not read the
     vectors into memory (it only checks their size against the counts), never returns
     document text, and applies the same checks and limits as ``ChatboxRAG.load``. The
     prompt rules in the file are returned so they can be read before loading.
 
     Args:
-        path: A save folder.
+        path: A save folder or a ``.rag`` file.
         max_total_bytes: Replaces the limit on the total uncompressed size.
         max_text_bytes: Replaces the limit on each of pages, chunks and parents.
         max_vector_bytes: Replaces the limit on the vectors file.
@@ -165,4 +183,6 @@ def inspect_index(
         IndexFormatError: Not a saved index, damaged, edited, over a limit or not understood.
     """
     limits = formats.make_limits(max_total_bytes, max_text_bytes, max_vector_bytes, max_chunks)
+    if Path(path).is_file():
+        return inspect_rag(path, limits)
     return inspect_folder(path, limits)

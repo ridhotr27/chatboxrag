@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models import BaseChatModel
 
@@ -36,9 +37,12 @@ from chatboxrag.errors import (
     ChatboxRAGError,
     ConfigError,
     EmbeddingMismatchError,
+    ModelError,
     ModelNotInstalledError,
+    did_you_mean,
 )
-from chatboxrag.formats import IndexData, make_limits
+from chatboxrag.export import read_rag, write_rag
+from chatboxrag.formats import IndexData, make_limits, select_documents
 from chatboxrag.graph import (
     answer_question,
     build_graph,
@@ -49,6 +53,7 @@ from chatboxrag.graph import (
 from chatboxrag.ingest import (
     Progress,
     chunk_and_embed,
+    embed_chunks,
     make_progress,
     rebuild_store,
 )
@@ -101,6 +106,19 @@ _MODEL_SETTINGS = ("temperature", "num_ctx", "max_tokens", "seed", "keep_alive")
 _SIZE_SETTINGS = ("chunking", "chunk_size", "child_size", "parent_chunking")
 # Text sample used to guess the language, in characters.
 _LANGUAGE_SAMPLE = 20_000
+
+
+def _shorten(text: str, limit: int = 80) -> str:
+    """A rule from a file, made safe to show in a message."""
+    clean = "".join(ch if ch.isprintable() else "?" for ch in text)
+    return clean if len(clean) <= limit else clean[:limit] + "..."
+
+
+def _chunking_text(info: dict[str, Any] | None) -> str:
+    """``recursive chunk_size=800 ...`` for messages."""
+    if not info:
+        return "unknown"
+    return " ".join([str(info["name"]), *(f"{k}={v}" for k, v in info["settings"].items())])
 
 
 def same_model(first: str, second: str) -> bool:
@@ -586,6 +604,273 @@ class ChatboxRAG:
         """
         write_folder(path, self._index_data(), overwrite)
 
+    def export(
+        self,
+        path: str | Path,
+        *,
+        files: str | Sequence[str] | None = None,
+        include_prompts: bool = False,
+        include_settings: bool = False,
+        overwrite: bool = False,
+    ) -> None:
+        """Write the index (or some of its documents) to one ``.rag`` file (SPEC §12).
+
+        The file is a zip with the document text, chunks, vectors and stored pages in plain
+        form: anyone who can read it can read your documents. By default it contains no
+        prompt rules, no template and no settings (the manifest records that). A stale index
+        is exported as it was built (the build settings only); the current settings are not
+        written unless ``include_settings`` is true. ``base_url``, ``keep_alive`` and ``num_ctx``
+        are never written. Checksums detect damage; the file is not signed. The file is
+        written aside and moved into place, so a failure leaves an existing file untouched.
+
+        Args:
+            path: The ``.rag`` file to create.
+            files: Only these file names (default: every document).
+            include_prompts: Also write the prompt rules and the custom template.
+            include_settings: Also write ``top_k``, ``min_score`` and the chunking settings
+                in use (never connection settings).
+            overwrite: Replace an existing ``.rag`` file made by ``export()``.
+
+        Raises:
+            ConfigError: A name in ``files`` is not indexed, or the path exists and is not
+                a ``.rag`` file.
+            IndexExistsError: The path exists and ``overwrite`` is false.
+        """
+        data = self._index_data(prompts=include_prompts, settings=False)
+        if include_settings:
+            used = set(
+                ignored_settings(self._settings.chunking, self._chunker, CHUNK_SETTING_NAMES)
+            )
+            keep = {"top_k", "min_score", "chunking", *CHUNK_SETTING_NAMES} - used
+            values = self._values()
+            data.current = {
+                "config": {k: values[k] for k in sorted(keep) if values.get(k) is not None}
+            }
+        if files is not None:
+            wanted = [files] if isinstance(files, str) else list(files)
+            known = {doc.file: doc.file_hash for doc in data.documents}
+            for name in wanted:
+                if name not in known:
+                    raise ConfigError(
+                        f"{name!r} is not indexed.{did_you_mean(name, sorted(known))} "
+                        f"Indexed files: {', '.join(sorted(known)) or 'none'}."
+                    )
+            if not wanted:
+                raise ConfigError("files is empty: name at least one indexed file, or use None.")
+            data = select_documents(data, {known[name] for name in wanted})
+        write_rag(path, data, overwrite)
+
+    def import_file(
+        self,
+        path: str | Path,
+        *,
+        reembed: bool = False,
+        replace: bool = False,
+        progress: Progress = None,
+        max_total_bytes: int | None = None,
+        max_text_bytes: int | None = None,
+        max_vector_bytes: int | None = None,
+        max_chunks: int | None = None,
+    ) -> list[AddResult]:
+        """Add the documents of a ``.rag`` file to this index (SPEC §12).
+
+        The file is untrusted: it is read without extracting anything and checked fully (see
+        ``export.py``); the limits can be raised with the ``max_*`` arguments. Nothing is
+        changed unless everything is valid. If the file contains prompt rules, a template or
+        settings, they are applied and announced with a warning that says exactly what was
+        loaded. Uses this object's own ``base_url`` (a file never carries one).
+
+        Args:
+            path: The ``.rag`` file.
+            reembed: The file was built with another embedding model: embed its chunk text
+                again with this object's model (needs that model; the old vectors are dropped).
+            replace: Replace documents that are already indexed (the same content, or another
+                version under the same name). Without it, known content is skipped and a
+                different document with the same name raises ``ConfigError``.
+            progress: As for ``add()`` (used only with ``reembed``).
+            max_total_bytes: Replaces the limit on the total uncompressed size.
+            max_text_bytes: Replaces the limit on each of pages, chunks and parents.
+            max_vector_bytes: Replaces the limit on the vectors file.
+            max_chunks: Replaces the limit on the number of chunks.
+
+        Returns:
+            One result per document in the file.
+
+        Raises:
+            IndexFormatError: The file is damaged, edited, over a limit, hostile or not understood.
+            EmbeddingMismatchError: Built with another embedding model and ``reembed`` is false.
+            ConfigError: The index is stale, its chunking differs from the file's, or a name clash.
+        """
+        limits = make_limits(max_total_bytes, max_text_bytes, max_vector_bytes, max_chunks)
+        callback = make_progress(progress)
+        data = read_rag(path, limits)
+        self._sync_empty_index()
+        stale = self._stale()
+        if stale:
+            raise ConfigError(
+                f"the index is out of date (built with {stale[0]}; now set to {stale[1]}). "
+                "Run reindex() before importing."
+            )
+        mine = self._store.chunking_info()
+        if self._store.count() and mine != data.chunking:
+            raise ConfigError(
+                "this file was built with other chunking settings than this index "
+                f"({_chunking_text(data.chunking)} in the file, {_chunking_text(mine)} here). An "
+                "index records one chunking setting, so a mix cannot be described or rebuilt. "
+                "Import into an empty ChatboxRAG, or run reindex() here with the file's "
+                "settings first."
+            )
+        if data.chunks and not same_model(data.embedding_model, self._target_label):
+            if not reembed:
+                raise EmbeddingMismatchError(
+                    f"this file was built with {data.embedding_model}, but this index uses "
+                    f"{self._target_label}. Vectors of different models cannot be mixed. To fix: "
+                    f"create the object with embeddings={data.embedding_model!r}, or call "
+                    "import_file(path, reembed=True) to embed the file's chunk text again with "
+                    f"{self._target_label} (that model must be running)."
+                )
+            reembed_needed = True
+        else:
+            reembed_needed = False
+            have = self._store.dimension()
+            if data.chunks and have and have != data.dimension:
+                raise EmbeddingMismatchError(
+                    f"the vectors in the file have {data.dimension} numbers but this index has "
+                    f"{have}: they come from different models. Use reembed=True."
+                )
+
+        indexed = self._store.documents()
+        old_hashes = {doc.file_hash for doc in indexed}
+        steps: list[tuple[str, str, str, str]] = []  # file, hash, status, indexed_as
+        if replace:
+            # Re-add every document; whatever holds the same content or the same name goes.
+            hashes = {d.file_hash for d in data.documents}
+            names = {d.file for d in data.documents}
+            old_names = {doc.file for doc in indexed}
+            todo = list(data.documents)
+            drop = {
+                doc.file_hash for doc in indexed if doc.file in names or doc.file_hash in hashes
+            } - hashes
+            for d in data.documents:
+                known = d.file_hash in old_hashes or d.file in old_names
+                steps.append((d.file, d.file_hash, "replaced" if known else "added", d.file))
+        else:
+            plan, outdated = plan_add([(d.file, d.file_hash) for d in data.documents], indexed)
+            if any(step.status == "replaced" for step in plan):
+                clash = next(step.file for step in plan if step.status == "replaced")
+                raise ConfigError(
+                    f"a different document named {clash!r} is already indexed. Pass "
+                    "replace=True to replace it, or rename one of them."
+                )
+            todo = [
+                d for d, step in zip(data.documents, plan, strict=True) if step.status != "skipped"
+            ]
+            drop = outdated - {d.file_hash for d in todo}
+            steps = [(p.file, p.file_hash, p.status, p.indexed_as) for p in plan]
+        rules, template, config = self._import_extras(data)
+
+        by_hash: dict[str, list[int]] = {}
+        for i, chunk in enumerate(data.chunks):
+            by_hash.setdefault(chunk.file_hash, []).append(i)
+        groups = [[data.chunks[i] for i in by_hash[d.file_hash]] for d in todo]
+        if reembed_needed and todo:
+            self._checker.require("embeddings")
+            vectors = embed_chunks(self._target_embeddings, groups, progress=callback)
+            self._check_new_vectors(vectors)
+        else:
+            vectors = [data.vectors[by_hash[d.file_hash]].tolist() for d in todo]
+
+        # --- commit: everything above was checked ---------------------------------------
+        was_empty = self._store.count() == 0
+        added = [d.file_hash for d in todo if d.file_hash not in old_hashes]
+        try:
+            for doc, chunks, vecs in zip(todo, groups, vectors, strict=True):
+                self._store.add(chunks, vecs, [doc])
+            for file_hash in drop:
+                self._store.remove(file_hash)
+            if was_empty and data.chunks:
+                self._store.set_chunking_info(data.chunking)
+                self._store.set_embedding_model(self._embeddings_label)
+        except BaseException:
+            for file_hash in added:  # a failure part-way: take back what was newly added
+                self._store.remove(file_hash)
+            raise
+        counts = {doc.file_hash: doc.n_chunks for doc in self._store.documents()}
+        results = [
+            AddResult(file, status, counts.get(file_hash, 0), indexed_as)  # type: ignore[arg-type]
+            for file, file_hash, status, indexed_as in steps
+        ]
+        self._apply_import_extras(rules, template, config)
+        self._warn_stale(stacklevel=3)
+        return results
+
+    def _check_new_vectors(self, vectors: list[list[list[float]]]) -> None:
+        """Vectors from the embedding model must all have one size, match the index, be numbers."""
+        flat = [vector for group in vectors for vector in group]
+        if not flat:
+            return
+        try:
+            array = np.asarray(flat, dtype=np.float32)
+        except (ValueError, TypeError) as exc:
+            raise ModelError("the embedding model returned vectors of different sizes.") from exc
+        have = self._store.dimension()
+        if array.ndim != 2 or (have and array.shape[1] != have) or not np.isfinite(array).all():
+            raise ModelError(
+                "the embedding model returned vectors that do not match this index "
+                "(wrong size or not numbers)."
+            )
+
+    def _import_extras(self, data: IndexData) -> tuple[list[str], str | None, dict[str, Any]]:
+        """Validate the prompt rules, template and settings of a file before anything changes."""
+        prompts = data.prompts or {}
+        rules = [
+            validate_rule(rule)
+            for rule in dict.fromkeys(prompts.get("rules", []))
+            if rule not in self._rules
+        ]
+        template = prompts.get("template")
+        if template is not None:
+            check_template(template)
+        config = dict((data.current or {}).get("config", {}))
+        if config:
+            merged = merge_config(self._config, config)
+            make_chunker(resolve(merged).chunking, resolve(merged).chunk)
+        return rules, template, config
+
+    def _apply_import_extras(
+        self, rules: list[str], template: str | None, config: dict[str, Any]
+    ) -> None:
+        """Apply what a file carried and say exactly what was loaded (never silently)."""
+        if rules:
+            self._rules.extend(rules)
+            self._warn_prompt_size(self._rules)
+            shown = "; ".join(
+                f"{i}. {_shorten(r)} [{len(r)} characters]" for i, r in enumerate(self._rules, 1)
+            )
+            warnings.warn(
+                f"this file contains {len(rules)} prompt rule(s); they are active ({shown}). "
+                "Use list_prompts() to read them in full and clear_prompts() to remove them.",
+                UserWarning,
+                stacklevel=3,
+            )
+        if template is not None:
+            self.set_prompt_template(template)
+            warnings.warn(
+                f"this file contains a custom prompt template ({len(template)} characters); it "
+                "is active. Use reset_prompt_template() to remove it.",
+                UserWarning,
+                stacklevel=3,
+            )
+        if config:
+            self._configure(config, stacklevel=3)
+            warnings.warn(
+                "this file contains settings; they were applied: "
+                + ", ".join(f"{k}={_shorten(repr(v), 40)}" for k, v in config.items())
+                + ". Use configure() to change them.",
+                UserWarning,
+                stacklevel=3,
+            )
+
     @classmethod
     def load(
         cls,
@@ -611,6 +896,8 @@ class ChatboxRAG:
         makes it stale, with a warning to run ``reindex()``; questions keep using the model
         that made the vectors until then. The folder is untrusted input: it is checked fully
         and the limits can be raised with the ``max_*`` arguments.
+        The saved prompt rules, template and settings are restored WITHOUT a warning (it is
+        your own saved index): read a folder you did not write with ``inspect_index()`` first.
 
         Raises:
             IndexFormatError: Missing, damaged, edited, over a limit or not understood.
@@ -703,8 +990,8 @@ class ChatboxRAG:
             self._store.set_chunking_info(data.chunking)
             self._store.set_embedding_model(self._embeddings_label)
 
-    def _index_data(self) -> IndexData:
-        """The index as plain data for ``save()``."""
+    def _index_data(self, *, prompts: bool = True, settings: bool = True) -> IndexData:
+        """The index as plain data for ``save()`` (everything) or ``export()`` (as asked)."""
         chunks, vectors, parents = self._store.snapshot()
         return IndexData(
             embedding_model=self._store.embedding_model() or self._embeddings_label,
@@ -715,12 +1002,14 @@ class ChatboxRAG:
             vectors=vectors,
             parents=parents,
             created_at=datetime.now(UTC).isoformat(timespec="seconds"),
-            prompts={"rules": list(self._rules), "template": self._template},
+            prompts={"rules": list(self._rules), "template": self._template} if prompts else None,
             current={
                 "llm": self._model_label,
                 "embeddings": self._target_label,
                 "config": explicit_settings(self._config),
-            },
+            }
+            if settings
+            else None,
         )
 
     def recommend(self, query_style: str = "factual") -> Recommendation:

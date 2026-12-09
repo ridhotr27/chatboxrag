@@ -21,9 +21,13 @@ The file is not signed, so a rewritten manifest (with matching checksums) is not
 
 import hashlib
 import json
+import os
 import re
+import zipfile
+import zlib
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
 import numpy as np
@@ -49,6 +53,8 @@ KNOWN_NAMES = frozenset((FOLDER_META, ZIP_META, *DATA_MEMBERS))
 
 _HASH = re.compile(r"[0-9a-f]{64}")
 _BLOCK = 1 << 20
+# What reading a damaged or hostile (zip) member can raise.
+_READ_ERRORS = (OSError, EOFError, ValueError, RuntimeError, zlib.error, zipfile.BadZipFile)
 
 
 @dataclass(frozen=True)
@@ -60,9 +66,9 @@ class Limits:
     can compress very well without being a threat).
     """
 
-    max_total_bytes: int = 3 << 29  # 1.5 GiB
-    max_text_bytes: int = 512 << 20  # pages, chunks and parents, each
-    max_vector_bytes: int = 1 << 30
+    max_total_bytes: int = 512 << 20  # 512 MiB, all members together
+    max_text_bytes: int = 128 << 20  # 128 MiB: pages, chunks and parents, each
+    max_vector_bytes: int = 256 << 20  # 256 MiB
     max_meta_bytes: int = 1 << 20  # manifest and prompts, each
     max_chunks: int = 2_000_000
     max_dimension: int = 8192
@@ -126,6 +132,20 @@ class Source(Protocol):
 
     def open(self, name: str) -> BinaryIO:
         """A binary stream of the member."""
+
+
+def fsync_directory(path: Path) -> None:
+    """Make a rename in ``path`` durable (best effort: not every system allows it)."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 # --- writing ---------------------------------------------------------------------
@@ -218,10 +238,29 @@ def encode(data: IndexData, meta_name: str) -> Iterator[tuple[str, bytes]]:
         "n_parents": len(data.parents),
         "n_pages": sum(d["n_pages"] for d in docs),
         "members": members,
+        "includes": {"prompts": data.prompts is not None, "settings": data.current is not None},
     }
     if data.current is not None:
         meta["current"] = data.current
     yield meta_name, json.dumps(meta, ensure_ascii=True, indent=2).encode("ascii")
+
+
+def select_documents(data: IndexData, file_hashes: set[str]) -> IndexData:
+    """A copy of the index holding only the given documents (chunks, vectors, parents, pages)."""
+    rows = [i for i, chunk in enumerate(data.chunks) if chunk.file_hash in file_hashes]
+    return IndexData(
+        embedding_model=data.embedding_model,
+        dimension=data.dimension if rows else 0,
+        chunking=data.chunking,
+        documents=[d for d in data.documents if d.file_hash in file_hashes],
+        chunks=[data.chunks[i] for i in rows],
+        vectors=data.vectors[rows] if rows else np.zeros((0, 0), dtype=np.float32),
+        parents=[p for p in data.parents if p.file_hash in file_hashes],
+        created_at=data.created_at,
+        library_version=data.library_version,
+        prompts=data.prompts,
+        current=data.current,
+    )
 
 
 # --- checking helpers ------------------------------------------------------------
@@ -252,9 +291,19 @@ def _need(
         raise IndexFormatError(
             f"{where}: field {key!r} must be between {lo} and {hi}, got {value}."
         )
-    if isinstance(value, str) and max_len is not None and len(value) > max_len:
-        raise IndexFormatError(f"{where}: field {key!r} is longer than {max_len} characters.")
+    if isinstance(value, str):
+        _utf8(value, f"{where}: field {key!r}")
+        if max_len is not None and len(value) > max_len:
+            raise IndexFormatError(f"{where}: field {key!r} is longer than {max_len} characters.")
     return value
+
+
+def _utf8(value: str, where: str) -> None:
+    """Text must be encodable (a lone surrogate would crash a later step)."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise IndexFormatError(f"{where} holds a character that is not valid text.") from exc
 
 
 def _only(obj: Mapping[str, Any], allowed: set[str], where: str) -> None:
@@ -294,6 +343,9 @@ def _scalars(obj: Any, where: str, *, depth_keys: int = 64) -> dict[str, Any]:
     for key, value in obj.items():
         if not isinstance(key, str) or len(key) > 100:
             raise IndexFormatError(f"{where}: a key is not short text.")
+        _utf8(key, f"{where}: a key")
+        if isinstance(value, str):
+            _utf8(value, f"{where}: field {key!r}")
         if not (value is None or isinstance(value, bool | int | float)) and not (
             isinstance(value, str) and len(value) <= 100_000
         ):
@@ -315,13 +367,22 @@ def _object(data: bytes, where: str) -> dict[str, Any]:
     return value
 
 
-def _jsonl(data: bytes, member: str, limits: Limits) -> Iterator[tuple[str, dict[str, Any]]]:
-    """Lines of a JSON-lines member as ``(where, object)``; a missing final newline is an error."""
+def _jsonl(
+    data: bytes, member: str, limits: Limits, expected: int, meta_name: str
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Lines of a JSON-lines member as ``(where, object)``.
+
+    A missing final newline or a number of lines other than ``expected`` is an error, found
+    before any line is parsed (so a file with millions of tiny lines is refused cheaply).
+    """
+    if data and not data.endswith(b"\n"):
+        raise IndexFormatError(f"{member} does not end with a newline; the file may be cut short.")
+    lines = data.count(b"\n")
+    if lines != expected:
+        raise IndexFormatError(f"{member} has {lines} lines; {meta_name} says {expected}.")
     if not data:
         return
     parts = data.split(b"\n")
-    if parts[-1] != b"":
-        raise IndexFormatError(f"{member} does not end with a newline; the file may be cut short.")
     for number, raw in enumerate(parts[:-1], start=1):
         where = f"{member} line {number}"
         if len(raw) > limits.max_line_bytes:
@@ -359,6 +420,7 @@ class Meta:
     n_pages: int
     members: dict[str, tuple[str, int]]
     current: dict[str, Any] | None
+    includes: dict[str, bool] | None = None
     sizes: dict[str, int] = field(default_factory=dict)
 
 
@@ -367,8 +429,11 @@ def read_member(source: Source, name: str, limit: int) -> bytes:
     size = source.size(name)
     if size > limit:
         raise IndexFormatError(f"{name} is {size} bytes; the limit is {limit}.")
-    with source.open(name) as stream:
-        data = stream.read(limit + 1)
+    try:
+        with source.open(name) as stream:
+            data = stream.read(limit + 1)
+    except _READ_ERRORS as exc:
+        raise IndexFormatError(f"{name} could not be read; it is damaged.") from exc
     if len(data) != size:
         raise IndexFormatError(f"{name} has {len(data)} bytes but its entry says {size}.")
     return data
@@ -408,6 +473,11 @@ def check_container(source: Source, limits: Limits, meta_name: str) -> Meta:
     for required in (PAGES, CHUNKS, VECTORS):
         if required not in declared:
             raise IndexFormatError(f"{required} is missing.")
+    if meta.includes is not None and meta.includes != {
+        "prompts": PROMPTS in declared,
+        "settings": meta.current is not None,
+    }:
+        raise IndexFormatError(f"{meta_name} says what it includes, but the content differs.")
     if (PARENTS in declared) != (meta.n_parents > 0):
         raise IndexFormatError(f"{PARENTS} must exist exactly when the index has parents.")
 
@@ -456,6 +526,7 @@ _META_KEYS = {
     "n_parents",
     "n_pages",
     "members",
+    "includes",
     "current",
 }
 _CURRENT_KEYS = {"llm", "embeddings", "config"}
@@ -486,7 +557,7 @@ def _parse_meta(raw: dict[str, Any], limits: Limits, where: str) -> Meta:
     )
     n_chunks = _need(raw, "n_chunks", int, where, lo=0, hi=limits.max_chunks)
     n_parents = _need(raw, "n_parents", int, where, lo=0, hi=limits.max_chunks)
-    n_pages = _need(raw, "n_pages", int, where, lo=0)
+    n_pages = _need(raw, "n_pages", int, where, lo=0, hi=limits.max_chunks)
     if (n_chunks == 0) != (dimension == 0):
         raise IndexFormatError(
             f"{where}: the dimension must be 0 exactly when there are no chunks."
@@ -506,7 +577,7 @@ def _parse_meta(raw: dict[str, Any], limits: Limits, where: str) -> Meta:
                 file=_file_name(_need(entry, "file", str, spot, max_len=255), spot),
                 file_hash=_hash(_need(entry, "file_hash", str, spot), spot),
                 page_count=_need(entry, "page_count", int, spot, lo=1),
-                n_pages=_need(entry, "n_pages", int, spot, lo=1),
+                n_pages=_need(entry, "n_pages", int, spot, lo=1, hi=limits.max_chunks),
                 n_chunks=_need(entry, "n_chunks", int, spot, lo=1),
                 n_parents=_need(entry, "n_parents", int, spot, lo=0),
             )
@@ -546,11 +617,26 @@ def _parse_meta(raw: dict[str, Any], limits: Limits, where: str) -> Meta:
         n_parents=n_parents,
         n_pages=n_pages,
         members=members,
-        current=_parse_current(raw.get("current"), f"{where} current"),
+        current=_parse_current(
+            raw.get("current"), f"{where} current", restricted=where == ZIP_META
+        ),
+        includes=_parse_includes(raw.get("includes"), where),
     )
 
 
-def _parse_current(value: Any, where: str) -> dict[str, Any] | None:
+def _parse_includes(value: Any, where: str) -> dict[str, bool] | None:
+    """What the file says it contains besides the documents (checked against reality later)."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise IndexFormatError(f"{where} includes must be an object.")
+    _only(value, {"prompts", "settings"}, f"{where} includes")
+    return {
+        key: bool(_need(value, key, bool, f"{where} includes")) for key in ("prompts", "settings")
+    }
+
+
+def _parse_current(value: Any, where: str, *, restricted: bool) -> dict[str, Any] | None:
     if value is None:
         return None
     if not isinstance(value, dict):
@@ -566,11 +652,15 @@ def _parse_current(value: Any, where: str) -> dict[str, Any] | None:
             raise IndexFormatError(
                 f"{where} config contains a base_url. A base_url is never stored in an index file."
             )
-        from chatboxrag.config import CONFIG_FIELDS  # local: config imports models, not formats
+        from chatboxrag.chunking import CHUNK_SETTING_NAMES
+        from chatboxrag.config import CONFIG_FIELDS  # local imports: avoid a cycle
 
-        unknown = sorted(set(config) - set(CONFIG_FIELDS))
+        allowed = set(CONFIG_FIELDS) - {"prompt_template"}  # a template travels in prompts.json
+        if restricted:  # a .rag file carries only what export() writes
+            allowed = {"top_k", "min_score", "chunking", *CHUNK_SETTING_NAMES}
+        unknown = sorted(set(config) - allowed)
         if unknown:
-            raise IndexFormatError(f"{where} config: unknown setting {unknown[0]!r}.")
+            raise IndexFormatError(f"{where} config: setting {unknown[0]!r} is not allowed here.")
         out["config"] = config
     return out
 
@@ -588,9 +678,13 @@ def _parse_prompts(data: bytes) -> dict[str, Any]:
         raise IndexFormatError(
             f"{PROMPTS}: rules must be up to 100 texts of up to 20000 characters."
         )
+    for rule in rules:
+        _utf8(rule, f"{PROMPTS}: a rule")
     template = raw.get("template", None)
     if template is not None and (not isinstance(template, str) or len(template) > 200_000):
         raise IndexFormatError(f"{PROMPTS}: template must be text or null.")
+    if template is not None:
+        _utf8(template, f"{PROMPTS}: the template")
     return {"rules": list(rules), "template": template}
 
 
@@ -600,13 +694,20 @@ def decode(source: Source, limits: Limits, meta_name: str) -> IndexData:
     Raises:
         IndexFormatError: Anything is damaged, over a limit, inconsistent or not understood.
     """
+    return _decode(source, limits, meta_name, load_vectors=True)[0]
+
+
+def _decode(
+    source: Source, limits: Limits, meta_name: str, *, load_vectors: bool
+) -> tuple[IndexData, Meta]:
+    """``decode``; with ``load_vectors=False`` the vectors file is only checked for its size."""
     meta = check_container(source, limits, meta_name)
     docs = {d.file_hash: d for d in meta.documents}
 
     pages_by_doc: dict[str, dict[int, str]] = {h: {} for h in docs}
     pages_data = read_member(source, PAGES, limits.max_text_bytes)
     _verify(PAGES, pages_data, meta)
-    for where, row in _jsonl(pages_data, PAGES, limits):
+    for where, row in _jsonl(pages_data, PAGES, limits, meta.n_pages, meta_name):
         _only(row, {"file_hash", "page", "text"}, where)
         file_hash = _need(row, "file_hash", str, where)
         if file_hash not in docs:
@@ -627,7 +728,7 @@ def decode(source: Source, limits: Limits, meta_name: str) -> IndexData:
     if PARENTS in meta.members:
         parent_data = read_member(source, PARENTS, limits.max_text_bytes)
         _verify(PARENTS, parent_data, meta)
-        for where, row in _jsonl(parent_data, PARENTS, limits):
+        for where, row in _jsonl(parent_data, PARENTS, limits, meta.n_parents, meta_name):
             _only(row, {"id", "file", "file_hash", "page", "page_end", "text"}, where)
             file_hash = _need(row, "file_hash", str, where)
             doc = _known(docs, file_hash, row, where)
@@ -650,7 +751,7 @@ def decode(source: Source, limits: Limits, meta_name: str) -> IndexData:
     used: set[str] = set()
     chunk_data = read_member(source, CHUNKS, limits.max_text_bytes)
     _verify(CHUNKS, chunk_data, meta)
-    for where, row in _jsonl(chunk_data, CHUNKS, limits):
+    for where, row in _jsonl(chunk_data, CHUNKS, limits, meta.n_chunks, meta_name):
         _only(
             row,
             {"id", "file", "file_hash", "page", "page_end", "text", "parent_id", "child_index"},
@@ -713,12 +814,15 @@ def decode(source: Source, limits: Limits, meta_name: str) -> IndexData:
                 f"{PARENTS}: a document has a different number of parents than listed."
             )
 
-    vector_data = read_member(source, VECTORS, limits.max_vector_bytes)
-    _verify(VECTORS, vector_data, meta)
-    vectors = np.frombuffer(vector_data, dtype="<f4").reshape(meta.n_chunks, meta.dimension)
-    vectors = vectors.astype(np.float32, copy=False)
-    if vectors.size and not np.isfinite(vectors).all():
-        raise IndexFormatError(f"{VECTORS} holds a value that is not a number.")
+    if load_vectors:
+        vector_data = read_member(source, VECTORS, limits.max_vector_bytes)
+        _verify(VECTORS, vector_data, meta)
+        vectors = np.frombuffer(vector_data, dtype="<f4").reshape(meta.n_chunks, meta.dimension)
+        vectors = vectors.astype(np.float32, copy=False)
+        if vectors.size and not np.isfinite(vectors).all():
+            raise IndexFormatError(f"{VECTORS} holds a value that is not a number.")
+    else:
+        vectors = np.zeros((0, meta.dimension), dtype=np.float32)  # size was checked already
 
     prompts = None
     if PROMPTS in meta.members:
@@ -737,7 +841,7 @@ def decode(source: Source, limits: Limits, meta_name: str) -> IndexData:
         )
         for d in meta.documents
     ]
-    return IndexData(
+    data = IndexData(
         embedding_model=meta.model,
         dimension=meta.dimension,
         chunking=meta.chunking,
@@ -750,6 +854,7 @@ def decode(source: Source, limits: Limits, meta_name: str) -> IndexData:
         prompts=prompts,
         current=meta.current,
     )
+    return data, meta
 
 
 def _known(
@@ -775,30 +880,19 @@ def _page_range(row: Mapping[str, Any], doc: DocMeta, where: str) -> tuple[int, 
 def summarize(
     source: Source, limits: Limits, meta_name: str, kind: str, size_on_disk: int, path: str
 ) -> IndexSummary:
-    """Describe an index file without loading its vectors or documents.
+    """Describe an index file without building an index or reading its vectors.
 
-    Applies the same checks as ``decode`` except those that need the content of the vectors
-    (their checksum): the size of ``vectors.f32`` is compared with the counts instead. The text
-    members are streamed through the checksum and their lines are counted, not kept.
+    Applies every check ``decode`` does (container, checksums, schemas, counts, cross
+    references, limits) except those that need the content of the vectors: the size of
+    ``vectors.f32`` is compared with the counts instead, and its checksum is not verified.
+    The vectors are never read into memory.
     """
-    meta = check_container(source, limits, meta_name)
-    counts = {PAGES: meta.n_pages, CHUNKS: meta.n_chunks, PARENTS: meta.n_parents}
-    for name, expected in counts.items():
-        if name not in meta.members:
-            continue
-        digest, lines = _stream(source, name, meta.sizes[name])
-        if digest != meta.members[name][0]:
-            raise IndexFormatError(f"{name} does not match its checksum: it was damaged or edited.")
-        if lines != expected:
-            raise IndexFormatError(f"{name} has {lines} lines; {meta_name} says {expected}.")
+    data, meta = _decode(source, limits, meta_name, load_vectors=False)
     rules: list[str] = []
     template: str | None = None
     has_prompts = PROMPTS in meta.members
-    if has_prompts:
-        data = read_member(source, PROMPTS, limits.max_meta_bytes)
-        _verify(PROMPTS, data, meta)
-        parsed = _parse_prompts(data)
-        rules, template = parsed["rules"], parsed["template"]
+    if data.prompts is not None:
+        rules, template = data.prompts["rules"], data.prompts["template"]
     return IndexSummary(
         path=path,
         kind=kind,
@@ -823,21 +917,3 @@ def summarize(
         has_settings=meta.current is not None,
         settings=meta.current,
     )
-
-
-def _stream(source: Source, name: str, size: int) -> tuple[str, int]:
-    """SHA-256 and line count of a member, read in blocks (nothing is kept)."""
-    digest = hashlib.sha256()
-    lines = total = 0
-    last = b"\n"
-    with source.open(name) as stream:
-        while block := stream.read(_BLOCK):
-            total += len(block)
-            if total > size:
-                raise IndexFormatError(f"{name} is longer than its entry says.")
-            digest.update(block)
-            lines += block.count(b"\n")
-            last = block[-1:]
-    if total != size or (total and last != b"\n"):
-        raise IndexFormatError(f"{name} is cut short or longer than its entry says.")
-    return digest.hexdigest(), lines

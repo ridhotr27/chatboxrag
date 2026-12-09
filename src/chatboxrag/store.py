@@ -325,6 +325,12 @@ class ChromaStore:
         self._parents.clear()
         self._pages.clear()
 
+    def dimension(self) -> int:
+        """Numbers per stored vector; 0 when nothing is stored."""
+        got = self._collection.get(limit=1, include=["embeddings"])
+        vectors = got["embeddings"]
+        return 0 if vectors is None or len(vectors) == 0 else len(vectors[0])
+
     def snapshot(self) -> tuple[list[Chunk], np.ndarray, list[ParentRecord]]:
         """Every stored chunk with its vector, and every parent, in a stable order.
 
