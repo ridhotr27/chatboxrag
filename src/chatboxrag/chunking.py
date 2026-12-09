@@ -19,27 +19,27 @@ from typing import Any, ClassVar, Protocol, runtime_checkable
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from chatboxrag.errors import ConfigError
+from chatboxrag.errors import ConfigError, did_you_mean
 from chatboxrag.loaders import LoadedPDF, Page
 
-# Fallbacks (SPEC §6).
-CHUNKING = "recursive"
-CHUNK_SIZE = 800
-MAX_DEFAULT_OVERLAP = 80
-JOIN_PAGES = False
-MIN_CHUNK_CHARS = 200
-GROUP_SIZE = 2
-OVERLAP_PARAGRAPHS = 0
-OVERLAP_SENTENCES = 1
-CHILD_SIZE = 400
-CHILD_OVERLAP = 40
-PARENT_CHUNKING = "recursive"
-PARENT_METHODS = ("recursive", "paragraph")
+# The fallbacks live in the table in recommend.py (SPEC §6); the names are kept here.
+from chatboxrag.recommend import (  # noqa: F401  (re-exported for config.py and tests)
+    CHILD_OVERLAP,
+    CHILD_SIZE,
+    CHUNK_SIZE,
+    GROUP_SIZE,
+    MAX_DEFAULT_OVERLAP,
+    METHOD_DEFAULTS,
+    MIN_CHUNK_CHARS,
+    OVERLAP_PARAGRAPHS,
+    OVERLAP_SENTENCES,
+    PARENT_CHUNKING,
+)
 
-# Fallbacks that differ per method; a value the user sets always wins.
-METHOD_DEFAULTS: dict[str, dict[str, int]] = {
-    "parent_child": {"chunk_size": 2000, "top_k": 2},
-}
+CHUNKING = "recursive"
+JOIN_PAGES = False
+
+PARENT_METHODS = ("recursive", "paragraph")
 
 # Every chunking setting of RAGConfig, in a fixed order.
 CHUNK_SETTING_NAMES = (
@@ -75,7 +75,7 @@ def default_min_chunk_chars(chunk_size: int) -> int:
 
 
 def default_child_size(chunk_size: int) -> int:
-    """``child_size`` used when it is not set: 400, or less so it stays below ``chunk_size``."""
+    """``child_size`` used when it is not set: ``CHILD_SIZE``, or less to stay below the parent."""
     return max(1, min(CHILD_SIZE, chunk_size // 2))
 
 
@@ -110,7 +110,7 @@ class ChunkSettings:
     overlap_paragraphs: int = OVERLAP_PARAGRAPHS
     overlap_sentences: int = OVERLAP_SENTENCES
     child_size: int = CHILD_SIZE
-    child_overlap: int = CHILD_OVERLAP
+    child_overlap: int = min(CHILD_OVERLAP, CHILD_SIZE // 10)
     parent_chunking: str = PARENT_CHUNKING
 
     def __post_init__(self) -> None:
@@ -165,7 +165,7 @@ class ChunkSettings:
         if self.parent_chunking not in PARENT_METHODS:
             raise ConfigError(
                 f"parent_chunking must be one of {', '.join(PARENT_METHODS)}; "
-                f"got {self.parent_chunking!r}."
+                f"got {self.parent_chunking!r}.{did_you_mean(self.parent_chunking, PARENT_METHODS)}"
             )
 
 
@@ -300,6 +300,7 @@ def check_chunking(chunking: object) -> None:
             raise ConfigError(
                 f"unknown chunking method {chunking!r}; choose from: "
                 f"{', '.join(sorted(CHUNKERS))}, or pass a Chunker object."
+                f"{did_you_mean(chunking, CHUNKERS)}"
             )
     elif not isinstance(chunking, Chunker):
         raise ConfigError(
@@ -788,7 +789,7 @@ class ParentChildChunker(_BuiltinChunker):
     name = "parent_child"
 
     def __init__(self, settings: ChunkSettings | None = None) -> None:
-        """Use ``settings``, or the fallbacks with a 2000-character parent.
+        """Use ``settings``, or the fallbacks (an 800-character parent).
 
         Raises:
             ConfigError: ``child_size`` or ``child_overlap`` does not fit.

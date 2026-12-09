@@ -1,30 +1,48 @@
 """ChatboxRAG facade: a thin layer over the other modules."""
 
+import contextlib
 import logging
 import math
+import sys
 import warnings
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models import BaseChatModel
 
 from chatboxrag.chunking import (
     CHUNK_SETTING_NAMES,
-    chunk_pdf,
     chunking_info,
     embedded_size,
     ignored_settings,
     make_chunker,
 )
-from chatboxrag.config import RAGConfig, context_budget_problem, resolve
-from chatboxrag.errors import ChatboxRAGError, ConfigError
+from chatboxrag.config import (
+    IndexStatus,
+    RAGConfig,
+    context_budget_problem,
+    format_config,
+    merge_config,
+    resolve,
+    settings_values,
+    stale_description,
+)
+from chatboxrag.errors import ChatboxRAGError, ConfigError, ModelNotInstalledError
 from chatboxrag.graph import (
     answer_question,
     build_graph,
     retrieve_sources,
     select_sources,
     stream_answer,
+)
+from chatboxrag.ingest import (
+    Progress,
+    chunk_and_embed,
+    make_progress,
+    rebuild_store,
 )
 from chatboxrag.loaders import find_pdfs, load_pdf
 from chatboxrag.models import (
@@ -33,8 +51,13 @@ from chatboxrag.models import (
     ModelChecker,
     OllamaEmbedder,
     build_chat_model,
+    list_models,
+    missing_message,
+    normalize,
     parse_model_name,
+    redact_url,
     resolve_url,
+    size_class,
     warn_if_remote,
 )
 from chatboxrag.prompts import (
@@ -45,10 +68,35 @@ from chatboxrag.prompts import (
     validate_rule,
     warn_if_large,
 )
+from chatboxrag.recommend import detect_language, recommend_settings
 from chatboxrag.store import ChromaStore, plan_add
-from chatboxrag.types import AddResult, Answer, AnswerStream, CheckResult, Source
+from chatboxrag.types import (
+    AddResult,
+    Answer,
+    AnswerStream,
+    CheckResult,
+    ConfigChange,
+    DocumentSummary,
+    Recommendation,
+    SizeClass,
+    Source,
+)
 
 logger = logging.getLogger(__name__)
+
+# "Not given" for configure(llm=..., embeddings=...), where None would also be a value.
+_KEEP: Any = object()
+# Settings that only change how the chat model is built.
+_MODEL_SETTINGS = ("temperature", "num_ctx", "max_tokens", "seed", "keep_alive")
+# Settings after which the embedding-context check should run again.
+_SIZE_SETTINGS = ("chunking", "chunk_size", "child_size", "parent_chunking")
+# Text sample used to guess the language, in characters.
+_LANGUAGE_SAMPLE = 20_000
+
+
+def _label(model: object, name: str | None) -> str:
+    """How a model is shown: ``ollama:<name>``, or the class of a ready-made object."""
+    return f"ollama:{name}" if name is not None else f"<{type(model).__name__} object>"
 
 
 class ChatboxRAG:
@@ -80,10 +128,12 @@ class ChatboxRAG:
             ConfigError: A model name, address or setting is invalid.
         """
         config = config or RAGConfig()
+        self._config = config
         self._settings = resolve(config)
         llm_name = parse_model_name(llm) if isinstance(llm, str) else None
         embeddings_name = parse_model_name(embeddings) if isinstance(embeddings, str) else None
         url = resolve_url(base_url)
+        self._url = url
         if llm_name or embeddings_name:
             warn_if_remote(url)
         self._warn_ignored(config, llm_name, embeddings_name)
@@ -102,7 +152,18 @@ class ChatboxRAG:
             embeddings = OllamaEmbedder(
                 parse_model_name(embeddings), url, self._settings.keep_alive
             )
-        self._embeddings = embeddings
+        self._llm: BaseChatModel = llm
+        self._llm_name = llm_name
+        self._model_label = _label(llm, llm_name)
+        self._detected_size: SizeClass = size_class(llm_name) if llm_name else "small"
+        # The embedder that made the index (``_embeddings``) can differ from the one that is
+        # set (``_target_*``) until reindex(): questions must use the index's own model.
+        self._embeddings: Embeddings = embeddings
+        self._embeddings_name = embeddings_name
+        self._embeddings_label = _label(embeddings, embeddings_name)
+        self._target_embeddings: Embeddings = embeddings
+        self._target_name = embeddings_name
+        self._target_label = self._embeddings_label
         self._checker = ModelChecker(url, llm_name, embeddings_name, self._settings.llm_size_class)
         self._chunk_size_checked = False
 
@@ -110,13 +171,8 @@ class ChatboxRAG:
         self._warn_chunk_settings(config)
         self._store = ChromaStore()
         self._store.set_chunking_info(chunking_info(self._chunker))
-        self._graph = build_graph(
-            self._store,
-            self._embeddings,
-            llm,
-            top_k=self._settings.top_k,
-            min_score=self._settings.min_score,
-        )
+        self._store.set_embedding_model(self._embeddings_label)
+        self._graph = self._build_graph()
         self._rules: list[str] = []
         self._template = self._settings.prompt_template
         if self._template is not None:
@@ -133,7 +189,28 @@ class ChatboxRAG:
         """Names of the indexed files, sorted."""
         return sorted({doc.file for doc in self._store.documents()})
 
-    def add(self, path_or_paths: str | Path | Sequence[str | Path]) -> list[AddResult]:
+    def document_info(self) -> list[DocumentSummary]:
+        """Counts for each indexed file, sorted by name.
+
+        ``n_chunks`` counts the embedded chunks: with ``parent_child`` these are the
+        children, and the parents are counted in ``n_parents``.
+        """
+        return [
+            DocumentSummary(doc.file, doc.n_pages, doc.n_chunks, doc.n_parents)
+            for doc in self._store.documents()
+        ]
+
+    @property
+    def needs_reindex(self) -> bool:
+        """Whether the index was built with other chunking or embedding settings."""
+        return self._stale() is not None
+
+    def add(
+        self,
+        path_or_paths: str | Path | Sequence[str | Path],
+        *,
+        progress: Progress = None,
+    ) -> list[AddResult]:
         """Index a PDF, a list of PDFs, or the PDFs in a folder.
 
         All files are read and embedded before anything is stored, so if one of
@@ -141,6 +218,9 @@ class ChatboxRAG:
 
         Args:
             path_or_paths: A file, a folder, or a list of them.
+            progress: ``True`` prints progress to stderr; a function ``f(done, total)``
+                is called with chunk counts. If the function raises, ``add`` stops
+                and the index stays as it was.
 
         Returns:
             One result per file, in order.
@@ -149,28 +229,32 @@ class ChatboxRAG:
             PDFNotFoundError: A path does not exist.
             InvalidPDFError: A file is not a readable PDF.
             EmptyPDFError: A PDF has no usable text or is encrypted.
-            ConfigError: Two different files in this call have the same name.
+            ConfigError: Two different files in this call have the same name, or the
+                index is out of date (run ``reindex()``).
             ModelNotInstalledError: The embedding model is not installed.
             OllamaUnreachableError: Ollama cannot be reached.
         """
+        callback = make_progress(progress)
+        self._sync_empty_index()
         self._checker.require("embeddings")
+        stale = self._stale()
+        if stale:
+            raise ConfigError(
+                f"the index is out of date (built with {stale[0]}; now set to {stale[1]}). "
+                "Run reindex() before adding more documents."
+            )
         self._check_chunk_size()
         docs = [load_pdf(path) for path in find_pdfs(path_or_paths)]
         plan, outdated = plan_add(
             [(doc.file, doc.file_hash) for doc in docs], self._store.documents()
         )
 
-        new_chunks = []
-        for doc, step in zip(docs, plan, strict=True):
-            if step.status == "skipped":
-                continue
-            chunks = chunk_pdf(doc, self._chunker)
-            vectors = self._embeddings.embed_documents([chunk.embed_text for chunk in chunks])
-            new_chunks.append((chunks, vectors))
+        todo = [doc for doc, step in zip(docs, plan, strict=True) if step.status != "skipped"]
+        embedded = chunk_and_embed(todo, self._chunker, self._embeddings, progress=callback)
 
         # Write new data first, then drop what it replaced.
-        for chunks, vectors in new_chunks:
-            self._store.add(chunks, vectors)
+        for doc, chunks, vectors in embedded:
+            self._store.add(chunks, vectors, [doc])
         for file_hash in outdated - {step.file_hash for step in plan if step.status != "skipped"}:
             self._store.remove(file_hash)
 
@@ -201,6 +285,7 @@ class ChatboxRAG:
         """
         rules = self._call_rules(prompts)
         self._checker.require("embeddings", "llm")
+        self._warn_stale(stacklevel=3)
         return answer_question(
             self._graph, question, self._file_filter(files), rules=rules, template=self._template
         )
@@ -218,6 +303,7 @@ class ChatboxRAG:
         """
         rules = self._call_rules(prompts)
         self._checker.require("embeddings", "llm")
+        self._warn_stale(stacklevel=3)
         return stream_answer(
             self._graph, question, self._file_filter(files), rules=rules, template=self._template
         )
@@ -239,6 +325,7 @@ class ChatboxRAG:
         """
         rules = self._call_rules(prompts)
         self._checker.require("embeddings")
+        self._warn_stale(stacklevel=3)
         sources = select_sources(
             self._store,
             self._embeddings,
@@ -310,11 +397,13 @@ class ChatboxRAG:
         """
         check_template(template)
         self._template = template
+        self._config = replace(self._config, prompt_template=template)
         self._warn_prompt_size(self._rules)
 
     def reset_prompt_template(self) -> None:
         """Go back to the built-in prompt."""
         self._template = None
+        self._config = replace(self._config, prompt_template=None)
 
     def search(
         self,
@@ -332,6 +421,7 @@ class ChatboxRAG:
             files: Only search these file names.
         """
         self._checker.require("embeddings")
+        self._warn_stale(stacklevel=3)
         return retrieve_sources(
             self._store,
             self._embeddings,
@@ -346,6 +436,363 @@ class ChatboxRAG:
         for file_hash in hashes:
             self._store.remove(file_hash)
         return bool(hashes)
+
+    # --- settings --------------------------------------------------------------------
+
+    def get_config(self) -> dict[str, Any]:
+        """The settings in use, resolved: nothing is ``None`` unless ``None`` is meant.
+
+        ``min_score``, ``seed`` and ``prompt_template`` can be ``None`` (off, not set,
+        built-in prompt). ``chunker`` holds the name and settings of the chunking method,
+        and ``llm_size_class`` is the override or an estimate from the model name. No
+        call to Ollama is made. The dict is a copy: changing it changes nothing.
+        """
+        return self._values()
+
+    def show_config(self) -> None:
+        """Print the settings in groups, how the index was built and whether it is stale.
+
+        Values that differ from the default of the chosen method are marked with ``*``.
+        Only settings and counts are shown, never file names or text from documents.
+        """
+        docs = self._store.documents()
+        info = self._store.chunking_info()
+        built = ""
+        if docs and info is not None:
+            parts = [f"chunking={info['name']!r}"]
+            parts += [f"{key}={value!r}" for key, value in info["settings"].items()]
+            parts.append(f"embeddings={self._store.embedding_model()}")
+            built = " ".join(parts)
+        index = IndexStatus(
+            n_documents=len(docs),
+            n_chunks=sum(doc.n_chunks for doc in docs),
+            n_parents=sum(doc.n_parents for doc in docs),
+            n_pages=sum(doc.n_pages for doc in docs),
+            built_with=built,
+            stale=self._stale(),
+        )
+        chunking = self._config.chunking
+        defaults = settings_values(
+            resolve(RAGConfig(chunking=chunking if isinstance(chunking, str) else None)),
+            self._chunker.name if isinstance(chunking, str) else "recursive",
+        )
+        defaults.update(llm=DEFAULT_LLM, embeddings=DEFAULT_EMBEDDINGS)
+        unused = set(ignored_settings(self._settings.chunking, self._chunker, CHUNK_SETTING_NAMES))
+        sys.stdout.write(format_config(self._values(), defaults, unused, index) + "\n")
+
+    def configure(self, **settings: Any) -> ConfigChange:
+        """Change settings; everything not named stays as it is.
+
+        Takes the settings of ``RAGConfig`` plus ``llm`` (the chat model) and
+        ``embeddings``. A value of ``None`` puts a setting back to automatic. Nothing is
+        changed if any value is invalid. ``top_k``, ``min_score``, ``prompt_template``,
+        ``seed``, the chat model and the other generation settings apply at once; the
+        chunking settings, ``join_pages`` and ``embeddings`` make the index stale until
+        ``reindex()``. ``base_url`` can only be set when creating the object.
+
+        Raises:
+            ConfigError: An unknown setting, or an invalid value or combination.
+            ModelNotInstalledError: The new chat model is not installed (the old one stays).
+            OllamaUnreachableError: The new chat model could not be checked.
+        """
+        return self._configure(settings, stacklevel=3)
+
+    def reindex(self, *, progress: Progress = None, **settings: Any) -> list[DocumentSummary]:
+        """Rebuild the index with the current settings, from the stored page text.
+
+        ``reindex(**settings)`` is ``configure(**settings)`` followed by the rebuild. The
+        PDF files are not needed. The new index replaces the old one only when it is
+        complete; if anything fails or ``progress`` raises, the old index stays usable
+        and unchanged (the settings you gave stay set, so call ``reindex()`` again).
+
+        Args:
+            progress: ``True`` prints progress to stderr; a function ``f(done, total)``
+                is called with chunk counts and may raise to cancel.
+            **settings: Settings for ``configure()``.
+
+        Returns:
+            The counts of every document in the new index.
+
+        Raises:
+            ConfigError: A setting is invalid, or a document has no stored pages.
+            ModelNotInstalledError: The embedding model is not installed.
+            OllamaUnreachableError: Ollama cannot be reached.
+        """
+        callback = make_progress(progress)
+        if settings:
+            self._configure(settings, stacklevel=4)
+        docs = self._store.stored_documents()
+        indexed = {doc.file_hash for doc in self._store.documents()}
+        if indexed - {doc.file_hash for doc in docs}:
+            raise ConfigError(
+                "some indexed documents have no stored pages, so they cannot be rebuilt; "
+                "add the PDFs again."
+            )
+        if not docs:
+            self._sync_empty_index()
+            return []
+        if self._target_name != self._embeddings_name:
+            ModelChecker(self._url, None, self._target_name).require("embeddings")
+        else:
+            self._checker.require("embeddings")
+
+        new_store = rebuild_store(
+            docs,
+            self._chunker,
+            self._target_embeddings,
+            self._target_label,
+            progress=callback,
+        )
+        old_store, self._store = self._store, new_store
+        self._use_target_embeddings()  # also rebuilds the graph around the new store
+        old_store.close()
+        self._chunk_size_checked = False
+        return self.document_info()
+
+    def recommend(self, query_style: str = "factual") -> Recommendation:
+        """Advice on chunk size, overlap and ``top_k`` (rule-based, not applied).
+
+        Apply it with ``configure(**recommendation.settings)``. The advice uses the size
+        of the chat model, the context window, the embedding model's limit and the
+        language of the stored text. Ollama is asked for the first and the third if it
+        is reachable; otherwise names and tables are used.
+
+        Args:
+            query_style: ``"factual"`` (short answers from one place) or ``"analytical"``.
+
+        Raises:
+            ConfigError: ``query_style`` is not one of the two styles.
+        """
+        status = self._checker.check().llm
+        embeddings = self._target_embeddings
+        embedding_tokens: int | None = None
+        if isinstance(embeddings, OllamaEmbedder):
+            embedding_tokens = embeddings.definition.max_tokens
+            with contextlib.suppress(ChatboxRAGError):  # unreachable: keep the table value
+                embedding_tokens = embeddings.context_length() or embedding_tokens
+        docs = self._store.stored_documents()
+        sample = ""
+        for doc in docs:
+            for page in doc.pages:
+                if len(sample) < _LANGUAGE_SAMPLE:
+                    sample += page.text + "\n"
+        total = sum(doc.page_count for doc in docs)
+        empty = sum(doc.page_count - len(doc.pages) for doc in docs)
+        settings = self._settings
+        return recommend_settings(
+            query_style=query_style,
+            size_class=status.size_class or self._size_class,
+            num_ctx=settings.num_ctx,
+            max_tokens=settings.max_tokens,
+            embedding_max_tokens=embedding_tokens,
+            language=detect_language(sample),
+            method=self._chunker.name,
+            parameter_size=status.parameter_size,
+            scanned_ratio=empty / total if total else 0.0,
+            current=self._values(),
+        )
+
+    # --- internals -------------------------------------------------------------------
+
+    @property
+    def _size_class(self) -> SizeClass:
+        """The override if there is one, else what was detected."""
+        return self._settings.llm_size_class or self._detected_size
+
+    def _values(self) -> dict[str, Any]:
+        """Every setting in use, in the order ``get_config()`` documents."""
+        values = settings_values(self._settings, self._chunker.name)
+        out: dict[str, Any] = {"chunking": values.pop("chunking")}
+        out["chunker"] = chunking_info(self._chunker)
+        out.update(values)
+        out["llm"] = self._model_label
+        out["embeddings"] = self._target_label
+        out["llm_size_class"] = self._size_class
+        out["base_url"] = redact_url(self._url)
+        out["prompt_template"] = self._template
+        out["prompt_rules"] = list(self._rules)
+        return out
+
+    def _build_graph(self) -> Any:
+        """The query graph for the current store, models and retrieval settings."""
+        return build_graph(
+            self._store,
+            self._embeddings,
+            self._llm,
+            top_k=self._settings.top_k,
+            min_score=self._settings.min_score,
+        )
+
+    def _stale(self) -> tuple[str, str] | None:
+        """``(built with, now set to)`` when the index no longer matches, else ``None``."""
+        if self._store.count() == 0:
+            return None
+        return stale_description(
+            self._store.chunking_info(),
+            self._store.embedding_model(),
+            chunking_info(self._chunker),
+            self._target_label,
+        )
+
+    def _warn_stale(self, stacklevel: int) -> None:
+        """Warn (once per call site, by Python's default filter) that the index is stale."""
+        stale = self._stale()
+        if stale:
+            warnings.warn(
+                f"index was built with {stale[0]}, current setting is {stale[1]}, run reindex()",
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+
+    def _sync_empty_index(self) -> None:
+        """An empty index has nothing to be stale: it takes the current settings."""
+        if self._store.count() == 0:
+            self._store.set_chunking_info(chunking_info(self._chunker))
+            self._store.set_embedding_model(self._target_label)
+            if self._embeddings is not self._target_embeddings:
+                self._use_target_embeddings()
+
+    def _use_target_embeddings(self) -> None:
+        """Questions and new documents now use the embedding model that is set."""
+        self._embeddings = self._target_embeddings
+        self._embeddings_name = self._target_name
+        self._embeddings_label = self._target_label
+        self._checker.set_model("embeddings", self._target_name)
+        self._graph = self._build_graph()
+
+    def _configure(self, settings: dict[str, Any], stacklevel: int) -> ConfigChange:
+        """Prepare everything that can fail, then commit it in one block."""
+        changes = dict(settings)
+        new_model = changes.pop("llm", _KEEP)
+        new_embeddings = changes.pop("embeddings", _KEEP)
+        old, old_chunker = self._settings, self._chunker
+        before = self._values()
+
+        config = merge_config(self._config, changes)
+        resolved = resolve(config)
+        chunker = make_chunker(resolved.chunking, resolved.chunk)
+        llm, llm_name, detected = self._next_llm(new_model, resolved)
+        target, target_name = self._next_embeddings(new_embeddings, resolved)
+
+        # --- commit: nothing below can fail -------------------------------------------
+        self._config, self._settings, self._chunker = config, resolved, chunker
+        if new_model is not _KEEP or llm is not self._llm:
+            self._llm, self._llm_name = llm, llm_name
+            self._model_label = _label(llm, llm_name)
+            self._detected_size = detected
+            self._checker.set_model("llm", llm_name)
+        self._checker.set_size_override(resolved.llm_size_class)
+        if "prompt_template" in changes:
+            self._template = config.prompt_template
+        embeddings_changed = target is not self._target_embeddings
+        self._target_embeddings, self._target_name = target, target_name
+        self._target_label = _label(target, target_name)
+        for embedder in (self._embeddings, self._target_embeddings):
+            if isinstance(embedder, OllamaEmbedder):
+                embedder.keep_alive = resolved.keep_alive
+        if self._store.count() == 0 or self._target_label == self._embeddings_label:
+            self._sync_empty_index()
+            if self._embeddings is not self._target_embeddings:
+                self._use_target_embeddings()
+        self._graph = self._build_graph()
+
+        self._warn_after_configure(changes, new_model, old, old_chunker, stacklevel + 1)
+        if embeddings_changed or any(name in changes for name in _SIZE_SETTINGS):
+            self._chunk_size_checked = False
+            self._check_chunk_size()
+        after = self._values()
+        skipped = {"chunker", "prompt_rules"}
+        changed = {
+            key: (before[key], after[key])
+            for key in after
+            if key not in skipped and before.get(key) != after[key]
+        }
+        return ConfigChange(changed=changed, needs_reindex=self.needs_reindex)
+
+    def _next_llm(
+        self, new_model: Any, resolved: Any
+    ) -> tuple[BaseChatModel, str | None, SizeClass]:
+        """The chat model after ``configure()``; a new name is checked against Ollama."""
+        old = self._settings
+        if new_model is not _KEEP and not isinstance(new_model, str):
+            if not isinstance(new_model, BaseChatModel):
+                raise ConfigError(
+                    "llm must be 'ollama:<name>' or a LangChain chat model object; "
+                    f"got {type(new_model).__name__}."
+                )
+            return new_model, None, "small"
+        name, detected = self._llm_name, self._detected_size
+        if new_model is not _KEEP:
+            name = parse_model_name(new_model)
+            installed = list_models(self._url)  # raises if the server cannot be reached
+            found = next((m for m in installed if normalize(m.name) == normalize(name)), None)
+            if found is None:
+                raise ModelNotInstalledError(missing_message(name, [m.name for m in installed]))
+            detected = size_class(name, found.parameter_size)
+        changed = any(getattr(resolved, key) != getattr(old, key) for key in _MODEL_SETTINGS)
+        if name is None:
+            return self._llm, None, detected
+        if new_model is _KEEP and not changed:
+            return self._llm, name, detected
+        llm = build_chat_model(
+            name,
+            self._url,
+            temperature=resolved.temperature,
+            num_ctx=resolved.num_ctx,
+            max_tokens=resolved.max_tokens,
+            seed=resolved.seed,
+            keep_alive=resolved.keep_alive,
+        )
+        return llm, name, detected
+
+    def _next_embeddings(self, new: Any, resolved: Any) -> tuple[Embeddings, str | None]:
+        """The embedding model that is set after ``configure()``."""
+        if new is _KEEP:
+            return self._target_embeddings, self._target_name
+        if isinstance(new, str):
+            name = parse_model_name(new)
+            return OllamaEmbedder(name, self._url, resolved.keep_alive), name
+        if not isinstance(new, Embeddings):
+            raise ConfigError(
+                "embeddings must be 'ollama:<name>' or a LangChain embeddings object; "
+                f"got {type(new).__name__}."
+            )
+        return new, None
+
+    def _warn_after_configure(
+        self,
+        changes: dict[str, Any],
+        new_model: Any,
+        old: Any,
+        old_chunker: Any,
+        stacklevel: int,
+    ) -> None:
+        """Warnings that follow a successful ``configure()``."""
+        settings = self._settings
+        if isinstance(new_model, str):
+            warn_if_remote(self._url)
+        if self._llm_name is None:
+            ignored = [name for name in _MODEL_SETTINGS if name in changes]
+            if ignored:
+                logger.warning(
+                    "%s ignored: a chat model object keeps its own settings", ", ".join(ignored)
+                )
+        explicit = [name for name in CHUNK_SETTING_NAMES if getattr(self._config, name) is not None]
+        now = set(ignored_settings(settings.chunking, self._chunker, explicit))
+        was_ignored = set(ignored_settings(old.chunking, old_chunker, explicit))
+        label = (
+            repr(settings.chunking) if isinstance(settings.chunking, str) else "a Chunker object"
+        )
+        for name in explicit:
+            if name in now and (name in changes or name not in was_ignored):
+                warnings.warn(
+                    f"{name} is ignored by chunking={label}", UserWarning, stacklevel=stacklevel
+                )
+        problem = context_budget_problem(settings)
+        if problem and problem != context_budget_problem(old):
+            warnings.warn(problem, UserWarning, stacklevel=stacklevel)
+        if "prompt_template" in changes and self._template is not None:
+            warn_if_large(self._rules, self._template, settings.num_ctx, stacklevel=stacklevel)
 
     def _call_rules(self, prompts: str | Sequence[str] | None) -> list[str]:
         """Stored rules plus the rules for one call; the latter are not stored."""
@@ -369,8 +816,8 @@ class ChatboxRAG:
         return names
 
     def _check_chunk_size(self) -> None:
-        """Warn, once, if chunks may not fit the embedding model."""
-        embeddings = self._embeddings
+        """Warn, once, if chunks may not fit the embedding model that builds the index."""
+        embeddings = self._target_embeddings
         if self._chunk_size_checked or not isinstance(embeddings, OllamaEmbedder):
             return
         try:

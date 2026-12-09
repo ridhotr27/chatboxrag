@@ -2,7 +2,7 @@
 
 Python library: add PDFs, then ask questions using a local LLM (Ollama) and RAG (Chroma + semantic search). Import name `chatboxrag`, main class `ChatboxRAG`. MIT license, Python >=3.11.
 
-The full design is in `docs/SPEC.md`. Do not copy it here. Before implementing a task, read the spec section it touches (API, settings, recommendation formula, export format, build order). If the spec is unclear or a task would change a decision, stop and ask. If a decision changes, update `docs/SPEC.md` in the same change.
+The full design is in `docs/SPEC.md`. Do not copy it here. Known limitations and later ideas: `docs/BACKLOG.md`; when starting slice 11, copy the limitations into the README. Before implementing a task, read the spec section it touches (API, settings, recommendation formula, export format, build order). If the spec is unclear or a task would change a decision, stop and ask. If a decision changes, update `docs/SPEC.md` in the same change.
 
 ## Commands
 
@@ -37,7 +37,7 @@ Run `pytest`, `ruff` and `mypy` after every change and fix failures before repor
 - Type hints on all functions, docstrings on public ones.
 - Do not add dependencies without asking. No cloud LLM or embedding providers.
 - No pickle anywhere (exports use JSON lines and `.npy` saved with `allow_pickle=False`).
-- Library code does not `print`. Use `logging`. Only `Recommendation.explain()` returns text for display.
+- Library code does not `print`, except `show_config()` and `progress=True`, which the user asked for. Use `logging`. Only `Recommendation.explain()` returns text for display.
 - Keep `chat.py` a thin facade. Logic goes in the other modules, as pure functions where possible (`recommend.py` must be testable without any model).
 - Every chunk carries metadata `file`, `file_hash`, `page`, `page_end` and the ID `{file_hash}:{chunk_index}`; `parent_child` children use `{file_hash}:{parent_index}.{child_index}` plus `parent_id` and `child_index`, and their parents are stored as plain text keyed by `parent_id`. Do not break this, export/remove/dedup depend on it.
 - Setting precedence: explicit user setting > recommendation > fallback.

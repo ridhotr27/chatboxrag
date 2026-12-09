@@ -1,4 +1,7 @@
-"""Exception types raised by the library."""
+"""Exception types raised by the library, and a helper for their messages."""
+
+import difflib
+from collections.abc import Iterable
 
 
 class ChatboxRAGError(Exception):
@@ -39,3 +42,14 @@ class EncryptedPDFError(EmptyPDFError):
 
 class ModelError(ChatboxRAGError):
     """Ollama reported a failure other than the ones above."""
+
+
+def did_you_mean(value: object, choices: Iterable[str]) -> str:
+    """`` Did you mean 'x'?`` for the closest valid choice, or an empty string.
+
+    Used in configuration errors so that a typo points at the right name or value.
+    """
+    if not isinstance(value, str):
+        return ""
+    close = difflib.get_close_matches(value, list(choices), n=1)
+    return f" Did you mean {close[0]!r}?" if close else ""

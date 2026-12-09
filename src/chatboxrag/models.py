@@ -28,6 +28,7 @@ from chatboxrag.errors import (
     ModelError,
     ModelNotInstalledError,
     OllamaUnreachableError,
+    did_you_mean,
 )
 from chatboxrag.types import CheckResult, ModelInfo, ModelStatus, SizeClass
 
@@ -83,7 +84,7 @@ def parse_model_name(name: str) -> str:
     provider, separator, model = name.partition(":")
     malformed = (
         f"invalid model name {name!r}: use 'ollama:<model>' or 'ollama:<model>:<tag>' "
-        "(supported providers: ollama)."
+        f"(supported providers: ollama).{did_you_mean(provider, ['ollama'])}"
     )
     if provider != "ollama" or not separator or not model or re.search(r"\s", model):
         raise ConfigError(malformed)
@@ -221,6 +222,11 @@ def warn_if_remote(url: str) -> None:
 def make_client(url: str, timeout: float | None = None) -> ollama.Client:
     """Create an Ollama client; local connections never go through a proxy."""
     return ollama.Client(host=url, timeout=timeout, trust_env=not is_local(url))
+
+
+def redact_url(url: str) -> str:
+    """The address without ``user:password@``, safe to show."""
+    return _redact(url)
 
 
 def _redact(url: str) -> str:
@@ -448,6 +454,21 @@ class ModelChecker:
         self._size_override = size_override
         # Roles not yet confirmed as usable.
         self._unconfirmed = {role for role, name in self._names.items() if name is not None}
+
+    def set_model(self, role: str, name: str | None) -> None:
+        """Check another model from now on (``None`` for a ready-made object).
+
+        A named model counts as not yet confirmed, so the next call that needs it checks.
+        """
+        self._names[role] = name
+        if name is None:
+            self._unconfirmed.discard(role)
+        else:
+            self._unconfirmed.add(role)
+
+    def set_size_override(self, override: SizeClass | None) -> None:
+        """Use another size class override for the language model."""
+        self._size_override = override
 
     def check(self) -> CheckResult:
         """Ask the server about both models."""

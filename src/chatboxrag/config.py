@@ -1,18 +1,15 @@
 """Configuration dataclass and settings."""
 
+import json
 import math
-from dataclasses import dataclass
-from typing import get_args
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
+from typing import Any, get_args
 
 from chatboxrag.chunking import (
-    CHUNK_SIZE,
+    CHUNK_SETTING_NAMES,
     CHUNKING,
-    GROUP_SIZE,
     JOIN_PAGES,
-    METHOD_DEFAULTS,
-    OVERLAP_PARAGRAPHS,
-    OVERLAP_SENTENCES,
-    PARENT_CHUNKING,
     Chunker,
     ChunkSettings,
     check_chunking,
@@ -22,20 +19,27 @@ from chatboxrag.chunking import (
     default_min_chunk_chars,
     default_overlap,
 )
-from chatboxrag.errors import ConfigError
+from chatboxrag.errors import ConfigError, did_you_mean
 from chatboxrag.prompts import check_template
+from chatboxrag.recommend import (
+    BUDGET_CHARS_PER_TOKEN,
+    CHUNK_SIZE,
+    GROUP_SIZE,
+    KEEP_ALIVE,
+    MAX_TOKENS,
+    METHOD_DEFAULTS,
+    NUM_CTX,
+    OVERLAP_PARAGRAPHS,
+    OVERLAP_SENTENCES,
+    PARENT_CHUNKING,
+    PROMPT_OVERHEAD,
+    TEMPERATURE,
+    TOP_K,
+)
 from chatboxrag.types import SizeClass
 
-# Hard-coded fallbacks (SPEC §6). Chunking fallbacks live in chunking.py.
-TOP_K = 4
-TEMPERATURE = 0.0
-NUM_CTX = 4096
-MAX_TOKENS = 256
-KEEP_ALIVE = 1800  # seconds
-# Tokens kept for the prompt's own text in the context budget (SPEC §7).
-PROMPT_OVERHEAD = 150
 
-
+# The fallbacks live in the table in recommend.py (SPEC §6, §7); the names are kept here.
 @dataclass(frozen=True)
 class RAGConfig:
     """Settings chosen by the user. ``None`` means "not set": the fallback is used.
@@ -90,33 +94,63 @@ class RAGConfig:
     def __post_init__(self) -> None:
         """Reject values that can never work.
 
+        Every message names the setting, the value given and what is allowed.
+
         Raises:
-            ConfigError: A setting is out of range.
+            ConfigError: A setting has the wrong type or is out of range.
         """
         for name in ("top_k", "num_ctx", "max_tokens"):
-            value = getattr(self, name)
-            if value is not None and value <= 0:
-                raise ConfigError(f"{name} must be positive, got {value}.")
-        if self.temperature is not None and self.temperature < 0:
-            raise ConfigError(f"temperature must not be negative, got {self.temperature}.")
-        if self.min_score is not None and not -1 <= self.min_score <= 1:
-            raise ConfigError(f"min_score must be between -1 and 1, got {self.min_score}.")
+            _check_whole(name, getattr(self, name), 1)
+        if self.seed is not None:
+            _check_whole("seed", self.seed, None)
         if self.keep_alive is not None and (
-            not isinstance(self.keep_alive, int) or self.keep_alive < -1
+            isinstance(self.keep_alive, bool)
+            or not isinstance(self.keep_alive, int)
+            or self.keep_alive < -1
         ):
             raise ConfigError(
-                f"keep_alive must be whole seconds, 0 or more, or -1; got {self.keep_alive!r}."
+                f"keep_alive must be whole seconds (0 or more) or -1 to keep the models "
+                f"loaded; got {self.keep_alive!r}."
+            )
+        if self.temperature is not None and (
+            isinstance(self.temperature, bool)
+            or not isinstance(self.temperature, int | float)
+            or self.temperature < 0
+        ):
+            raise ConfigError(f"temperature must be a number, 0 or more; got {self.temperature!r}.")
+        if self.min_score is not None and (
+            isinstance(self.min_score, bool)
+            or not isinstance(self.min_score, int | float)
+            or not -1 <= self.min_score <= 1
+        ):
+            raise ConfigError(
+                f"min_score must be a number from -1 to 1, or None to turn it off; "
+                f"got {self.min_score!r}."
             )
         if self.llm_size_class is not None and self.llm_size_class not in get_args(SizeClass):
+            classes = get_args(SizeClass)
             raise ConfigError(
-                f"llm_size_class must be one of {', '.join(get_args(SizeClass))}; "
-                f"got {self.llm_size_class!r}."
+                f"llm_size_class must be one of {', '.join(classes)}; "
+                f"got {self.llm_size_class!r}.{did_you_mean(self.llm_size_class, classes)}"
             )
         if self.prompt_template is not None:
             check_template(self.prompt_template)
         if self.chunking is not None:
             check_chunking(self.chunking)
         chunk_settings(self)  # validates the chunking values together
+
+
+def _check_whole(name: str, value: object, minimum: int | None) -> None:
+    """Require a whole number (not a bool), at least ``minimum`` if one is given."""
+    if value is None:
+        return
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or (minimum is not None and value < minimum)
+    ):
+        allowed = "a whole number" if minimum is None else f"a whole number, {minimum} or more"
+        raise ConfigError(f"{name} must be {allowed}; got {value!r}.")
 
 
 def _method_default(config: RAGConfig, name: str, fallback: int) -> int:
@@ -133,7 +167,7 @@ def chunk_settings(config: RAGConfig) -> ChunkSettings:
     """
     size = config.chunk_size
     if size is not None and (isinstance(size, bool) or not isinstance(size, int) or size <= 0):
-        raise ConfigError(f"chunk_size must be positive, got {size}.")
+        raise ConfigError(f"chunk_size must be a whole number, 1 or more; got {size!r}.")
     size = _method_default(config, "chunk_size", CHUNK_SIZE) if size is None else size
     c = config
     child = c.child_size
@@ -211,7 +245,7 @@ def context_budget_problem(settings: Settings) -> str | None:
     Estimate: ``top_k`` chunks of ``chunk_size`` characters at 3 characters per token,
     against ``num_ctx`` minus the prompt overhead and ``max_tokens``.
     """
-    needed = math.ceil(settings.top_k * settings.chunk_size / 3)
+    needed = math.ceil(settings.top_k * settings.chunk_size / BUDGET_CHARS_PER_TOKEN)
     usable = settings.num_ctx - PROMPT_OVERHEAD - settings.max_tokens
     if needed <= usable:
         return None
@@ -220,3 +254,190 @@ def context_budget_problem(settings: Settings) -> str | None:
         f"tokens, more than the {usable} left in num_ctx ({settings.num_ctx}) after the "
         f"prompt and max_tokens; lower top_k or chunk_size, or raise num_ctx."
     )
+
+
+# --- changing settings ---------------------------------------------------------------
+
+CONFIG_FIELDS = tuple(f.name for f in fields(RAGConfig))
+# Settings of configure() that are not RAGConfig fields: the models.
+MODEL_SETTINGS = ("llm", "embeddings")
+
+
+def merge_config(config: RAGConfig, changes: Mapping[str, Any]) -> RAGConfig:
+    """A new config with ``changes`` applied; everything else stays as it was.
+
+    A value of ``None`` puts that setting back to automatic. The result is validated as
+    at construction, so a bad value raises before anything is applied.
+
+    Raises:
+        ConfigError: An unknown setting name, or any invalid value or combination.
+    """
+    for name in changes:
+        if name in CONFIG_FIELDS:
+            continue
+        valid = ", ".join(sorted((*CONFIG_FIELDS, *MODEL_SETTINGS)))
+        if name == "model":
+            raise ConfigError(
+                "unknown setting 'model': use llm=... to change the chat model "
+                "(for example llm='ollama:qwen2:0.5b')."
+            )
+        if name == "base_url":
+            raise ConfigError(
+                "base_url cannot be changed after construction: another server changes which "
+                "models exist and where your text goes. Create a new ChatboxRAG(base_url=...)."
+            )
+        raise ConfigError(
+            f"unknown setting {name!r}.{did_you_mean(name, [*CONFIG_FIELDS, *MODEL_SETTINGS])} "
+            f"Valid settings: {valid}."
+        )
+    values = {name: getattr(config, name) for name in CONFIG_FIELDS}
+    values.update(changes)
+    return RAGConfig(**values)
+
+
+def settings_values(settings: Settings, chunker_name: str) -> dict[str, Any]:
+    """The resolved values in the order ``get_config()`` shows them (no models, no prompt)."""
+    chunk = settings.chunk
+    return {
+        "chunking": chunker_name,
+        "chunk_size": chunk.chunk_size,
+        "chunk_overlap": chunk.chunk_overlap,
+        "join_pages": chunk.join_pages,
+        "min_chunk_chars": chunk.min_chunk_chars,
+        "group_size": chunk.group_size,
+        "overlap_paragraphs": chunk.overlap_paragraphs,
+        "overlap_sentences": chunk.overlap_sentences,
+        "child_size": chunk.child_size,
+        "child_overlap": chunk.child_overlap,
+        "parent_chunking": chunk.parent_chunking,
+        "top_k": settings.top_k,
+        "min_score": settings.min_score,
+        "temperature": settings.temperature,
+        "num_ctx": settings.num_ctx,
+        "max_tokens": settings.max_tokens,
+        "seed": settings.seed,
+        "keep_alive": settings.keep_alive,
+    }
+
+
+def stale_description(
+    built: Mapping[str, Any] | None,
+    built_embeddings: str | None,
+    current: Mapping[str, Any],
+    current_embeddings: str,
+) -> tuple[str, str] | None:
+    """Compare how an index was built with the current settings.
+
+    Args:
+        built: Chunker ``{"name", "settings"}`` recorded with the index.
+        built_embeddings: Embedding model label recorded with the index.
+        current: The same for the current chunker.
+        current_embeddings: Label of the embedding model that is set now.
+
+    Returns:
+        ``None`` if they match, else ``(old, new)`` texts listing only what differs.
+    """
+
+    def flat(info: Mapping[str, Any] | None) -> dict[str, Any]:
+        return {} if info is None else {"chunking": info["name"], **info["settings"]}
+
+    old, new = flat(built), flat(current)
+    missing = object()
+    differing = [
+        key
+        for key in dict.fromkeys([*old, *new])
+        if json.dumps(old.get(key, missing), default=repr)
+        != json.dumps(new.get(key, missing), default=repr)
+    ]
+    old_parts = [f"{key}={old[key]!r}" for key in differing if key in old]
+    new_parts = [f"{key}={new[key]!r}" for key in differing if key in new]
+    if built_embeddings != current_embeddings:
+        old_parts.append(f"embeddings={built_embeddings}")
+        new_parts.append(f"embeddings={current_embeddings}")
+    if not old_parts and not new_parts:
+        return None
+    return " ".join(old_parts), " ".join(new_parts)
+
+
+@dataclass(frozen=True)
+class IndexStatus:
+    """What ``show_config()`` prints about the index; counts only."""
+
+    n_documents: int
+    n_chunks: int
+    n_parents: int
+    n_pages: int
+    built_with: str
+    stale: tuple[str, str] | None
+
+
+_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Chunking", ("chunking", *CHUNK_SETTING_NAMES)),
+    ("Retrieval", ("top_k", "min_score")),
+    (
+        "Models",
+        (
+            "llm",
+            "embeddings",
+            "llm_size_class",
+            "temperature",
+            "num_ctx",
+            "max_tokens",
+            "seed",
+            "keep_alive",
+            "base_url",
+        ),
+    ),
+)
+
+
+def format_config(
+    values: Mapping[str, Any],
+    defaults: Mapping[str, Any],
+    unused: set[str],
+    index: IndexStatus,
+) -> str:
+    """Readable settings text.
+
+    It holds only settings and counts, never file names or any text from documents,
+    rules or templates.
+
+    Args:
+        values: ``get_config()``.
+        defaults: The default value of each setting for the chosen method.
+        unused: Chunking settings the method does not use.
+        index: Counts and staleness of the index.
+    """
+    lines = ["ChatboxRAG settings  (* = differs from the default for this method)"]
+    for title, names in _GROUPS:
+        lines.append("")
+        lines.append(title)
+        for name in names:
+            if name not in values:
+                continue
+            value = values[name]
+            shown = "off" if name == "min_score" and value is None else repr(value)
+            if name in ("chunking", "llm", "embeddings", "base_url"):
+                shown = str(value)
+            note = ""
+            if name in defaults and value != defaults[name]:
+                note = f" *  (default {defaults[name]!r})"
+            if name in unused:
+                note += "  (not used by this method)"
+            if name == "llm_size_class":
+                note += "  (estimated from the name unless set)"
+            lines.append(f"  {name:<19}{shown}{note}")
+    template = "custom" if values.get("prompt_template") is not None else "built-in"
+    lines += ["", "Prompt", f"  rules: {len(values.get('prompt_rules', []))}, template: {template}"]
+    lines += ["", "Index"]
+    lines.append(
+        f"  documents: {index.n_documents}, chunks: {index.n_chunks}, "
+        f"parents: {index.n_parents}, pages kept: {index.n_pages}"
+    )
+    lines.append(f"  built with: {index.built_with or 'nothing indexed yet'}")
+    if index.stale is None:
+        lines.append("  status: up to date")
+    else:
+        old, new = index.stale
+        lines.append(f"  status: STALE. Built with {old}; now set to {new}. Run reindex().")
+    return "\n".join(lines)

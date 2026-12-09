@@ -16,6 +16,7 @@ from chromadb.config import Settings
 
 from chatboxrag.chunking import Chunk, ParentRecord
 from chatboxrag.errors import ConfigError
+from chatboxrag.loaders import LoadedPDF
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,8 @@ class DocumentInfo:
     file: str
     file_hash: str
     n_chunks: int
+    n_parents: int = 0
+    n_pages: int = 0
 
 
 @dataclass(frozen=True)
@@ -93,8 +96,17 @@ def plan_add(
 class VectorStore(Protocol):
     """What the rest of the library needs from a vector database."""
 
-    def add(self, chunks: Sequence[Chunk], embeddings: Sequence[Sequence[float]]) -> None:
-        """Store chunks, replacing earlier chunks of the same documents."""
+    def add(
+        self,
+        chunks: Sequence[Chunk],
+        embeddings: Sequence[Sequence[float]],
+        documents: Sequence[LoadedPDF] = (),
+    ) -> None:
+        """Store chunks, replacing earlier chunks of the same documents.
+
+        ``documents`` are the cleaned pages the chunks came from; they are kept so the
+        index can be rebuilt without the PDF files (``reindex()``).
+        """
         ...
 
     def search(
@@ -130,6 +142,22 @@ class VectorStore(Protocol):
         """Whether the stored chunks are children of separately stored parents."""
         ...
 
+    def stored_documents(self) -> list[LoadedPDF]:
+        """The cleaned pages of every indexed document, sorted by file name."""
+        ...
+
+    def embedding_model(self) -> str | None:
+        """Label of the embedding model that made the stored vectors, if recorded."""
+        ...
+
+    def set_embedding_model(self, label: str) -> None:
+        """Record which embedding model made the stored vectors."""
+        ...
+
+    def close(self) -> None:
+        """Free the stored data; the store must not be used afterwards."""
+        ...
+
 
 class ChromaStore:
     """In-memory Chroma implementation of ``VectorStore`` using cosine distance.
@@ -149,9 +177,17 @@ class ChromaStore:
         )
         # Index metadata; written to index.json once save() exists (SPEC §11).
         self._chunking: dict[str, Any] | None = None
+        self._embedding_model: str | None = None
         self._parents: dict[str, ParentRecord] = {}
+        # Cleaned pages per document hash, for reindex() (SPEC §10); kept as loaded.
+        self._pages: dict[str, LoadedPDF] = {}
 
-    def add(self, chunks: Sequence[Chunk], embeddings: Sequence[Sequence[float]]) -> None:
+    def add(
+        self,
+        chunks: Sequence[Chunk],
+        embeddings: Sequence[Sequence[float]],
+        documents: Sequence[LoadedPDF] = (),
+    ) -> None:
         """Store chunks, replacing earlier chunks of the same documents.
 
         Raises:
@@ -181,6 +217,8 @@ class ChromaStore:
 
         new_parents = {c.parent.id: c.parent for c in chunks if c.parent is not None}
         self._parents.update(new_parents)
+        for doc in documents:
+            self._pages[doc.file_hash] = doc
 
         # Delete leftovers only after writing, so a failed write keeps the old data.
         stale = old_ids - {chunk.id for chunk in chunks}
@@ -249,8 +287,15 @@ class ChromaStore:
         """List the indexed documents, sorted by file name."""
         metadatas = self._collection.get(include=["metadatas"])["metadatas"] or []
         counts = Counter((str(m["file"]), str(m["file_hash"])) for m in metadatas)
+        parents = Counter(p.file_hash for p in self._parents.values())
         return [
-            DocumentInfo(file=file, file_hash=file_hash, n_chunks=n)
+            DocumentInfo(
+                file=file,
+                file_hash=file_hash,
+                n_chunks=n,
+                n_parents=parents[file_hash],
+                n_pages=len(self._pages[file_hash].pages) if file_hash in self._pages else 0,
+            )
             for (file, file_hash), n in sorted(counts.items())
         ]
 
@@ -259,6 +304,25 @@ class ChromaStore:
         self._collection.delete(where={"file_hash": file_hash})
         for parent_id in [pid for pid, p in self._parents.items() if p.file_hash == file_hash]:
             del self._parents[parent_id]
+        self._pages.pop(file_hash, None)
+
+    def stored_documents(self) -> list[LoadedPDF]:
+        """The cleaned pages of every indexed document, sorted by file name then hash."""
+        return sorted(self._pages.values(), key=lambda doc: (doc.file, doc.file_hash))
+
+    def embedding_model(self) -> str | None:
+        """Label of the embedding model that made the stored vectors, if recorded."""
+        return self._embedding_model
+
+    def set_embedding_model(self, label: str) -> None:
+        """Record which embedding model made the stored vectors."""
+        self._embedding_model = label
+
+    def close(self) -> None:
+        """Delete the collection and forget parents and pages."""
+        self._client.delete_collection(self._collection.name)
+        self._parents.clear()
+        self._pages.clear()
 
     def parents(self) -> list[ParentRecord]:
         """All stored parents, sorted by ID."""

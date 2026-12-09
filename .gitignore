@@ -39,3 +39,9 @@ Rencana Implementasi ChatboxRAG.xlsx
 .DS_Store
 .idea/
 .vscode/
+
+# Evaluation harness: private PDFs, raw results, throwaway venv, questions drawn from them
+evals/private/
+evals/results/raw/
+evals/.venv-eval/
+evals/questions.json

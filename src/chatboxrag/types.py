@@ -1,8 +1,8 @@
 """Result types such as Answer and Source."""
 
 from collections.abc import Generator, Iterator, Sequence
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 SizeClass = Literal["tiny", "small", "medium", "large"]
 
@@ -58,7 +58,8 @@ class AddResult:
         file: Name of the file that was passed in.
         status: ``added``, ``replaced`` (an older version with the same name was
             removed) or ``skipped`` (identical content is already indexed).
-        n_chunks: Number of chunks indexed for this content.
+        n_chunks: Number of embedded chunks indexed for this content. With
+            ``parent_child`` these are the children; the parents are not counted.
         indexed_as: Name the content is indexed under. It differs from ``file``
             when identical content was already added under another name.
     """
@@ -166,4 +167,72 @@ class CheckResult:
                 extras = [status.parameter_size, status.size_class]
                 detail = ", ".join(["installed", *(e for e in extras if e)])
             lines.append(f"{label} {status.name}: {detail}")
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class ConfigChange:
+    """What ``configure()`` did.
+
+    Attributes:
+        changed: For every setting whose value in use changed: ``(old, new)``. Values
+            are the resolved ones, as ``get_config()`` shows them.
+        needs_reindex: The index no longer matches the chunking or embedding settings;
+            ``reindex()`` rebuilds it.
+    """
+
+    changed: dict[str, tuple[Any, Any]]
+    needs_reindex: bool
+
+
+@dataclass(frozen=True)
+class DocumentSummary:
+    """Counts for one indexed document.
+
+    Attributes:
+        file: Name of the PDF.
+        n_pages: Pages with text that are kept (needed by ``reindex()``).
+        n_chunks: Embedded chunks; with ``parent_child`` these are the children.
+        n_parents: Parents given to the model; 0 unless the method is ``parent_child``.
+    """
+
+    file: str
+    n_pages: int
+    n_chunks: int
+    n_parents: int
+
+
+@dataclass(frozen=True)
+class Recommendation:
+    """Rule-based settings advice from ``ChatboxRAG.recommend()``.
+
+    Nothing is applied: pass ``settings`` to ``configure(**settings)`` to use it.
+
+    Attributes:
+        settings: Recommended values by setting name.
+        reasons: How each number was reached.
+        warnings: Things to know, such as a very small model.
+        current: The values in use for the same settings, for comparison.
+    """
+
+    settings: dict[str, int]
+    reasons: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    current: dict[str, Any] = field(default_factory=dict)
+
+    def explain(self) -> str:
+        """Readable text: settings (with the current value), reasons and warnings."""
+        lines = ["Recommended settings (rule-based, unverified)"]
+        for name, value in self.settings.items():
+            now = self.current.get(name)
+            note = ""
+            if now is not None:
+                note = "  (in use: same)" if now == value else f"  (in use: {now})"
+            lines.append(f"  {name} = {value}{note}")
+        lines.append("Why")
+        lines += [f"  - {reason}" for reason in self.reasons]
+        if self.warnings:
+            lines.append("Warnings")
+            lines += [f"  - {warning}" for warning in self.warnings]
+        lines.append("Apply with: configure(**recommendation.settings); then reindex() if needed.")
         return "\n".join(lines)
