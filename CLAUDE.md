@@ -20,7 +20,7 @@ Run `pytest`, `ruff` and `mypy` after every change and fix failures before repor
 
 ## Layout
 
-`src/chatboxrag/`: `chat.py` (ChatboxRAG facade), `loaders.py` (PDF read + clean), `chunking.py`, `store.py` (Chroma behind a small interface), `graph.py` (LangGraph: retrieve -> route -> generate / no_answer), `models.py` (Ollama model names + checks), `recommend.py` (rule-based settings), `export.py` (.rag files), `config.py`, `types.py`, `errors.py`. Tests live in `tests/`.
+`src/chatboxrag/`: `chat.py` (ChatboxRAG facade), `loaders.py` (PDF read + clean), `chunking.py`, `store.py` (Chroma behind a small interface), `graph.py` (LangGraph: retrieve -> route -> generate / no_answer), `models.py` (Ollama model names + checks), `recommend.py` (rule-based settings), `ingest.py` (batch embedding, progress, rebuild), `formats.py` (plain-file index format and its checks), `persist.py` (save folders, `inspect_index`), `export.py` (.rag files), `config.py`, `types.py`, `errors.py`. Tests live in `tests/`.
 
 ## Decisions already made (details in the spec)
 
@@ -36,7 +36,7 @@ Run `pytest`, `ruff` and `mypy` after every change and fix failures before repor
 - Public API is only what `src/chatboxrag/__init__.py` exports. Keep everything else internal.
 - Type hints on all functions, docstrings on public ones.
 - Do not add dependencies without asking. No cloud LLM or embedding providers.
-- No pickle anywhere (exports use JSON lines and `.npy` saved with `allow_pickle=False`).
+- No pickle anywhere (save folders and `.rag` files use JSON, JSON lines and raw little-endian float32 `vectors.f32`; nothing loads numpy with `allow_pickle=True`). Index files are untrusted input: read them only through `formats.py`/`persist.py`/`export.py`, which check them. Never store `base_url` in a file (see `docs/DECISIONS.md`).
 - Library code does not `print`, except `show_config()` and `progress=True`, which the user asked for. Use `logging`. Only `Recommendation.explain()` returns text for display.
 - Keep `chat.py` a thin facade. Logic goes in the other modules, as pure functions where possible (`recommend.py` must be testable without any model).
 - Every chunk carries metadata `file`, `file_hash`, `page`, `page_end` and the ID `{file_hash}:{chunk_index}`; `parent_child` children use `{file_hash}:{parent_index}.{child_index}` plus `parent_id` and `child_index`, and their parents are stored as plain text keyed by `parent_id`. Do not break this, export/remove/dedup depend on it.

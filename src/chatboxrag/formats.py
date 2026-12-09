@@ -1,0 +1,843 @@
+"""The plain-file index format, shared by save folders (SPEC §11) and ``.rag`` files (§12).
+
+One place writes and reads every piece, so a folder and a ``.rag`` file cannot drift apart:
+
+* ``pages.jsonl``: ``{file_hash, page, text}``, the cleaned page text (for ``reindex()``).
+* ``chunks.jsonl``: ``{id, file, file_hash, page, page_end, text[, parent_id, child_index]}``.
+* ``vectors.f32``: raw little-endian float32, row ``i`` belongs to line ``i`` of ``chunks.jsonl``.
+* ``parents.jsonl``: ``parent_child`` only.
+* ``prompts.json``: ``{rules, template}``, optional.
+* a metadata file (``index.json`` in a folder, ``manifest.json`` in a ``.rag`` file) with the
+  format version, how the index was built, the documents and a SHA-256 for every other member.
+
+These files hold the document text in plain form: whoever can read them can read the
+documents. Nothing here uses pickle; vectors are read with ``numpy.frombuffer``.
+
+Everything read is treated as untrusted: sizes, counts, names, types and cross references are
+checked against ``Limits`` before anything is used, and error messages name the member, line and
+field but never print text from the file. Checksums detect damage and edits to a single member.
+The file is not signed, so a rewritten manifest (with matching checksums) is not detected.
+"""
+
+import hashlib
+import json
+import re
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
+from typing import Any, BinaryIO, Protocol
+
+import numpy as np
+
+import chatboxrag
+from chatboxrag.chunking import Chunk, ParentRecord
+from chatboxrag.errors import IndexFormatError
+from chatboxrag.loaders import LoadedPDF, Page
+from chatboxrag.types import IndexSummary, SavedDocument
+
+FORMAT_NAME = "chatboxrag-index"
+FORMAT_VERSION = 1
+
+FOLDER_META = "index.json"
+ZIP_META = "manifest.json"
+PAGES = "pages.jsonl"
+CHUNKS = "chunks.jsonl"
+VECTORS = "vectors.f32"
+PARENTS = "parents.jsonl"
+PROMPTS = "prompts.json"
+DATA_MEMBERS = (PAGES, CHUNKS, VECTORS, PARENTS, PROMPTS)
+KNOWN_NAMES = frozenset((FOLDER_META, ZIP_META, *DATA_MEMBERS))
+
+_HASH = re.compile(r"[0-9a-f]{64}")
+_BLOCK = 1 << 20
+
+
+@dataclass(frozen=True)
+class Limits:
+    """Upper bounds applied to every file that is read (SPEC §12).
+
+    Sizes are uncompressed bytes. The ratios compare uncompressed with compressed size of a
+    ``.rag`` member and apply only to members of at least ``ratio_floor`` bytes (small members
+    can compress very well without being a threat).
+    """
+
+    max_total_bytes: int = 3 << 29  # 1.5 GiB
+    max_text_bytes: int = 512 << 20  # pages, chunks and parents, each
+    max_vector_bytes: int = 1 << 30
+    max_meta_bytes: int = 1 << 20  # manifest and prompts, each
+    max_chunks: int = 2_000_000
+    max_dimension: int = 8192
+    max_line_bytes: int = 4 << 20
+    max_text_ratio: int = 50
+    max_vector_ratio: int = 5
+    ratio_floor: int = 1 << 20
+
+
+def make_limits(
+    max_total_bytes: int | None = None,
+    max_text_bytes: int | None = None,
+    max_vector_bytes: int | None = None,
+    max_chunks: int | None = None,
+) -> Limits:
+    """The default limits with any of the four size limits replaced."""
+    base = Limits()
+    values = {
+        "max_total_bytes": max_total_bytes,
+        "max_text_bytes": max_text_bytes,
+        "max_vector_bytes": max_vector_bytes,
+        "max_chunks": max_chunks,
+    }
+    for name, value in values.items():
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 1
+        ):
+            raise IndexFormatError(f"{name} must be a whole number, 1 or more; got {value!r}.")
+    given = {name: value for name, value in values.items() if value is not None}
+    return Limits(**{**base.__dict__, **given})
+
+
+@dataclass
+class IndexData:
+    """Everything in an index file, as Python objects (vectors as one float32 array)."""
+
+    embedding_model: str
+    dimension: int
+    chunking: dict[str, Any]
+    documents: list[LoadedPDF]
+    chunks: list[Chunk]
+    vectors: np.ndarray
+    parents: list[ParentRecord]
+    created_at: str = ""
+    library_version: str = ""
+    prompts: dict[str, Any] | None = None
+    current: dict[str, Any] | None = None
+
+
+class Source(Protocol):
+    """Where the members of an index come from: a folder or a ``.rag`` zip."""
+
+    def names(self) -> list[str]:
+        """Member names present (a zip lists everything; a folder only the known names)."""
+
+    def size(self, name: str) -> int:
+        """Uncompressed size in bytes."""
+
+    def compressed_size(self, name: str) -> int | None:
+        """Compressed size, or ``None`` when the member is not compressed."""
+
+    def open(self, name: str) -> BinaryIO:
+        """A binary stream of the member."""
+
+
+# --- writing ---------------------------------------------------------------------
+
+
+def _line(obj: Mapping[str, Any]) -> bytes:
+    return json.dumps(obj, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def encode(data: IndexData, meta_name: str) -> Iterator[tuple[str, bytes]]:
+    """Yield ``(member name, bytes)`` for every member, the metadata file last.
+
+    One member is built at a time, so memory stays near the size of the largest one.
+    The metadata lists the SHA-256 and size of every other member.
+    """
+    members: dict[str, dict[str, Any]] = {}
+
+    def emit(name: str, payload: bytes) -> tuple[str, bytes]:
+        members[name] = {"sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)}
+        return name, payload
+
+    pages = [
+        {"file_hash": doc.file_hash, "page": page.number, "text": page.text}
+        for doc in sorted(data.documents, key=lambda d: d.file_hash)
+        for page in sorted(doc.pages, key=lambda p: p.number)
+    ]
+    yield emit(PAGES, b"".join(_line(p) for p in pages))
+    del pages
+
+    rows = []
+    for chunk in data.chunks:
+        row: dict[str, Any] = {
+            "id": chunk.id,
+            "file": chunk.file,
+            "file_hash": chunk.file_hash,
+            "page": chunk.page,
+            "page_end": chunk.page_end,
+            "text": chunk.embed_text if chunk.parent is not None else chunk.text,
+        }
+        if chunk.parent is not None and chunk.child_index is not None:
+            row["parent_id"] = chunk.parent.id
+            row["child_index"] = chunk.child_index
+        rows.append(row)
+    yield emit(CHUNKS, b"".join(_line(r) for r in rows))
+    del rows
+
+    vectors = np.asarray(data.vectors, dtype="<f4")
+    if vectors.size and not np.isfinite(vectors).all():
+        raise IndexFormatError("the index holds a vector with a value that is not a number.")
+    yield emit(VECTORS, vectors.tobytes())
+
+    if data.parents:
+        parents = [
+            {
+                "id": p.id,
+                "file": p.file,
+                "file_hash": p.file_hash,
+                "page": p.page,
+                "page_end": p.page_end,
+                "text": p.text,
+            }
+            for p in data.parents
+        ]
+        yield emit(PARENTS, b"".join(_line(p) for p in parents))
+    if data.prompts is not None:
+        yield emit(PROMPTS, json.dumps(data.prompts, ensure_ascii=True, indent=2).encode("ascii"))
+
+    docs = []
+    for doc in sorted(data.documents, key=lambda d: (d.file, d.file_hash)):
+        mine = [c for c in data.chunks if c.file_hash == doc.file_hash]
+        docs.append(
+            {
+                "file": doc.file,
+                "file_hash": doc.file_hash,
+                "page_count": doc.page_count,
+                "n_pages": len(doc.pages),
+                "n_chunks": len(mine),
+                "n_parents": len({c.parent.id for c in mine if c.parent is not None}),
+            }
+        )
+    meta: dict[str, Any] = {
+        "format": FORMAT_NAME,
+        "format_version": FORMAT_VERSION,
+        "library_version": data.library_version or chatboxrag.__version__,
+        "created_at": data.created_at,
+        "embedding": {"model": data.embedding_model, "dimension": data.dimension},
+        "chunking": data.chunking,
+        "documents": docs,
+        "n_chunks": len(data.chunks),
+        "n_parents": len(data.parents),
+        "n_pages": sum(d["n_pages"] for d in docs),
+        "members": members,
+    }
+    if data.current is not None:
+        meta["current"] = data.current
+    yield meta_name, json.dumps(meta, ensure_ascii=True, indent=2).encode("ascii")
+
+
+# --- checking helpers ------------------------------------------------------------
+
+
+def _need(
+    obj: Mapping[str, Any],
+    key: str,
+    kind: type,
+    where: str,
+    *,
+    lo: int | None = None,
+    hi: int | None = None,
+    max_len: int | None = None,
+) -> Any:
+    """A field of the right type and size, or ``IndexFormatError`` (never echoes text)."""
+    if key not in obj:
+        raise IndexFormatError(f"{where}: field {key!r} is missing.")
+    value = obj[key]
+    ok = isinstance(value, kind) and not (kind is int and isinstance(value, bool))
+    if not ok:
+        raise IndexFormatError(
+            f"{where}: field {key!r} must be {kind.__name__}, got {type(value).__name__}."
+        )
+    if isinstance(value, int) and (
+        (lo is not None and value < lo) or (hi is not None and value > hi)
+    ):
+        raise IndexFormatError(
+            f"{where}: field {key!r} must be between {lo} and {hi}, got {value}."
+        )
+    if isinstance(value, str) and max_len is not None and len(value) > max_len:
+        raise IndexFormatError(f"{where}: field {key!r} is longer than {max_len} characters.")
+    return value
+
+
+def _only(obj: Mapping[str, Any], allowed: set[str], where: str) -> None:
+    extra = sorted(str(k) for k in obj if k not in allowed)
+    if extra:
+        raise IndexFormatError(f"{where}: unknown field {extra[0]!r}.")
+
+
+def _file_name(value: str, where: str) -> str:
+    """A file name as shown to users: never a path."""
+    bad = (
+        not value
+        or value in {".", ".."}
+        or "/" in value
+        or "\\" in value
+        or any(not ch.isprintable() for ch in value)
+    )
+    if bad:
+        raise IndexFormatError(
+            f"{where}: a file name must be 1 to 255 printable characters without '/' or '\\\\'."
+        )
+    return value
+
+
+def _hash(value: str, where: str) -> str:
+    if not _HASH.fullmatch(value):
+        raise IndexFormatError(f"{where}: field 'file_hash' must be 64 lowercase hex characters.")
+    return value
+
+
+def _scalars(obj: Any, where: str, *, depth_keys: int = 64) -> dict[str, Any]:
+    """A flat JSON object of simple values."""
+    if not isinstance(obj, dict):
+        raise IndexFormatError(f"{where} must be an object.")
+    if len(obj) > depth_keys:
+        raise IndexFormatError(f"{where} has more than {depth_keys} entries.")
+    for key, value in obj.items():
+        if not isinstance(key, str) or len(key) > 100:
+            raise IndexFormatError(f"{where}: a key is not short text.")
+        if not (value is None or isinstance(value, bool | int | float)) and not (
+            isinstance(value, str) and len(value) <= 100_000
+        ):
+            raise IndexFormatError(f"{where}: field {key!r} must be a simple value.")
+    return dict(obj)
+
+
+def _json(data: bytes, where: str) -> Any:
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError) as exc:
+        raise IndexFormatError(f"{where} is not valid JSON.") from exc
+
+
+def _object(data: bytes, where: str) -> dict[str, Any]:
+    value = _json(data, where)
+    if not isinstance(value, dict):
+        raise IndexFormatError(f"{where} must be a JSON object.")
+    return value
+
+
+def _jsonl(data: bytes, member: str, limits: Limits) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Lines of a JSON-lines member as ``(where, object)``; a missing final newline is an error."""
+    if not data:
+        return
+    parts = data.split(b"\n")
+    if parts[-1] != b"":
+        raise IndexFormatError(f"{member} does not end with a newline; the file may be cut short.")
+    for number, raw in enumerate(parts[:-1], start=1):
+        where = f"{member} line {number}"
+        if len(raw) > limits.max_line_bytes:
+            raise IndexFormatError(f"{where} is longer than {limits.max_line_bytes} bytes.")
+        yield where, _object(raw, where)
+
+
+# --- reading ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DocMeta:
+    """One document as listed in the metadata file."""
+
+    file: str
+    file_hash: str
+    page_count: int
+    n_pages: int
+    n_chunks: int
+    n_parents: int
+
+
+@dataclass(frozen=True)
+class Meta:
+    """The validated metadata file."""
+
+    library_version: str
+    created_at: str
+    model: str
+    dimension: int
+    chunking: dict[str, Any]
+    documents: list[DocMeta]
+    n_chunks: int
+    n_parents: int
+    n_pages: int
+    members: dict[str, tuple[str, int]]
+    current: dict[str, Any] | None
+    sizes: dict[str, int] = field(default_factory=dict)
+
+
+def read_member(source: Source, name: str, limit: int) -> bytes:
+    """Read a whole member, never more than ``limit`` bytes, and check its size."""
+    size = source.size(name)
+    if size > limit:
+        raise IndexFormatError(f"{name} is {size} bytes; the limit is {limit}.")
+    with source.open(name) as stream:
+        data = stream.read(limit + 1)
+    if len(data) != size:
+        raise IndexFormatError(f"{name} has {len(data)} bytes but its entry says {size}.")
+    return data
+
+
+def _limit_for(name: str, limits: Limits) -> int:
+    if name == VECTORS:
+        return limits.max_vector_bytes
+    if name in (PROMPTS, FOLDER_META, ZIP_META):
+        return limits.max_meta_bytes
+    return limits.max_text_bytes
+
+
+def check_container(source: Source, limits: Limits, meta_name: str) -> Meta:
+    """Validate the metadata and the shape of the container; read no other member.
+
+    Checks: format and version, schema, member names, declared against real sizes, size and
+    compression-ratio limits, and counts. Raises ``IndexFormatError`` for anything wrong.
+    """
+    names = source.names()
+    if len(names) != len(set(names)):
+        raise IndexFormatError("the file lists the same member name twice.")
+    for name in names:
+        if name not in KNOWN_NAMES - ({FOLDER_META, ZIP_META} - {meta_name}):
+            raise IndexFormatError(f"unknown member in the file (name of {len(name)} characters).")
+    if meta_name not in names:
+        raise IndexFormatError(f"{meta_name} is missing: this is not a saved ChatboxRAG index.")
+    raw = _object(read_member(source, meta_name, limits.max_meta_bytes), meta_name)
+    meta = _parse_meta(raw, limits, meta_name)
+
+    declared = set(meta.members)
+    present = {name for name in names if name != meta_name}
+    if missing := sorted(declared - present):
+        raise IndexFormatError(f"{missing[0]} is listed in {meta_name} but missing.")
+    if extra := sorted(present - declared):
+        raise IndexFormatError(f"{extra[0]} is present but not listed in {meta_name}.")
+    for required in (PAGES, CHUNKS, VECTORS):
+        if required not in declared:
+            raise IndexFormatError(f"{required} is missing.")
+    if (PARENTS in declared) != (meta.n_parents > 0):
+        raise IndexFormatError(f"{PARENTS} must exist exactly when the index has parents.")
+
+    sizes: dict[str, int] = {}
+    for name in sorted(declared):
+        size = source.size(name)
+        if size != meta.members[name][1]:
+            raise IndexFormatError(
+                f"{name} has {size} bytes, {meta_name} says {meta.members[name][1]}."
+            )
+        if size > _limit_for(name, limits):
+            raise IndexFormatError(
+                f"{name} is {size} bytes; the limit is {_limit_for(name, limits)}."
+            )
+        packed = source.compressed_size(name)
+        if packed is not None and size >= limits.ratio_floor:
+            ratio = limits.max_vector_ratio if name == VECTORS else limits.max_text_ratio
+            if size > max(packed, 1) * ratio:
+                raise IndexFormatError(
+                    f"{name} expands more than {ratio} to 1 ({packed} to {size} bytes): "
+                    "this looks like a compression bomb."
+                )
+        sizes[name] = size
+    if sum(sizes.values()) > limits.max_total_bytes:
+        raise IndexFormatError(
+            f"the members add up to {sum(sizes.values())} bytes; "
+            f"the limit is {limits.max_total_bytes}."
+        )
+    if sizes[VECTORS] != meta.n_chunks * meta.dimension * 4:
+        raise IndexFormatError(
+            f"{VECTORS} has {sizes[VECTORS]} bytes; {meta.n_chunks} chunks of "
+            f"{meta.dimension} numbers need {meta.n_chunks * meta.dimension * 4}."
+        )
+    return Meta(**{**meta.__dict__, "sizes": sizes})
+
+
+_META_KEYS = {
+    "format",
+    "format_version",
+    "library_version",
+    "created_at",
+    "embedding",
+    "chunking",
+    "documents",
+    "n_chunks",
+    "n_parents",
+    "n_pages",
+    "members",
+    "current",
+}
+_CURRENT_KEYS = {"llm", "embeddings", "config"}
+
+
+def _parse_meta(raw: dict[str, Any], limits: Limits, where: str) -> Meta:
+    if raw.get("format") != FORMAT_NAME:
+        raise IndexFormatError(f"{where} is not a ChatboxRAG index file.")
+    version = _need(raw, "format_version", int, where)
+    if version != FORMAT_VERSION:
+        raise IndexFormatError(
+            f"{where} has format version {version}; this library reads version {FORMAT_VERSION}."
+        )
+    _only(raw, _META_KEYS, where)
+    library = _need(raw, "library_version", str, where, max_len=100)
+    created = _need(raw, "created_at", str, where, max_len=100)
+    embedding = _need(raw, "embedding", dict, where)
+    _only(embedding, {"model", "dimension"}, f"{where} embedding")
+    model = _need(embedding, "model", str, f"{where} embedding", max_len=300)
+    dimension = _need(
+        embedding, "dimension", int, f"{where} embedding", lo=0, hi=limits.max_dimension
+    )
+    chunking = _need(raw, "chunking", dict, where)
+    _only(chunking, {"name", "settings"}, f"{where} chunking")
+    chunking_name = _need(chunking, "name", str, f"{where} chunking", max_len=100)
+    settings = _scalars(
+        _need(chunking, "settings", dict, f"{where} chunking"), f"{where} chunking settings"
+    )
+    n_chunks = _need(raw, "n_chunks", int, where, lo=0, hi=limits.max_chunks)
+    n_parents = _need(raw, "n_parents", int, where, lo=0, hi=limits.max_chunks)
+    n_pages = _need(raw, "n_pages", int, where, lo=0)
+    if (n_chunks == 0) != (dimension == 0):
+        raise IndexFormatError(
+            f"{where}: the dimension must be 0 exactly when there are no chunks."
+        )
+
+    documents: list[DocMeta] = []
+    listed = _need(raw, "documents", list, where)
+    if len(listed) > limits.max_chunks:
+        raise IndexFormatError(f"{where} lists too many documents.")
+    for i, entry in enumerate(listed, start=1):
+        spot = f"{where} document {i}"
+        if not isinstance(entry, dict):
+            raise IndexFormatError(f"{spot} must be an object.")
+        _only(entry, {"file", "file_hash", "page_count", "n_pages", "n_chunks", "n_parents"}, spot)
+        documents.append(
+            DocMeta(
+                file=_file_name(_need(entry, "file", str, spot, max_len=255), spot),
+                file_hash=_hash(_need(entry, "file_hash", str, spot), spot),
+                page_count=_need(entry, "page_count", int, spot, lo=1),
+                n_pages=_need(entry, "n_pages", int, spot, lo=1),
+                n_chunks=_need(entry, "n_chunks", int, spot, lo=1),
+                n_parents=_need(entry, "n_parents", int, spot, lo=0),
+            )
+        )
+    if len({d.file_hash for d in documents}) != len(documents):
+        raise IndexFormatError(f"{where} lists a document hash twice.")
+    if len({d.file for d in documents}) != len(documents):
+        raise IndexFormatError(f"{where} lists a file name twice.")
+    totals = (sum(d.n_chunks for d in documents), sum(d.n_parents for d in documents))
+    if totals != (n_chunks, n_parents) or sum(d.n_pages for d in documents) != n_pages:
+        raise IndexFormatError(f"{where}: the document counts do not add up to the totals.")
+
+    members: dict[str, tuple[str, int]] = {}
+    declared = _need(raw, "members", dict, where)
+    for name, entry in declared.items():
+        if name not in DATA_MEMBERS:
+            raise IndexFormatError(
+                f"{where} lists an unknown member (name of {len(str(name))} characters)."
+            )
+        spot = f"{where} member {name}"
+        if not isinstance(entry, dict):
+            raise IndexFormatError(f"{spot} must be an object.")
+        _only(entry, {"sha256", "size"}, spot)
+        digest = _need(entry, "sha256", str, spot, max_len=64)
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise IndexFormatError(f"{spot}: sha256 must be 64 lowercase hex characters.")
+        members[name] = (digest, _need(entry, "size", int, spot, lo=0))
+
+    return Meta(
+        library_version=library,
+        created_at=created,
+        model=model,
+        dimension=dimension,
+        chunking={"name": chunking_name, "settings": settings},
+        documents=documents,
+        n_chunks=n_chunks,
+        n_parents=n_parents,
+        n_pages=n_pages,
+        members=members,
+        current=_parse_current(raw.get("current"), f"{where} current"),
+    )
+
+
+def _parse_current(value: Any, where: str) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise IndexFormatError(f"{where} must be an object.")
+    _only(value, _CURRENT_KEYS, where)
+    out: dict[str, Any] = {}
+    for key in ("llm", "embeddings"):
+        if key in value:
+            out[key] = _need(value, key, str, where, max_len=300)
+    if "config" in value:
+        config = _scalars(value["config"], f"{where} config")
+        if "base_url" in config:
+            raise IndexFormatError(
+                f"{where} config contains a base_url. A base_url is never stored in an index file."
+            )
+        from chatboxrag.config import CONFIG_FIELDS  # local: config imports models, not formats
+
+        unknown = sorted(set(config) - set(CONFIG_FIELDS))
+        if unknown:
+            raise IndexFormatError(f"{where} config: unknown setting {unknown[0]!r}.")
+        out["config"] = config
+    return out
+
+
+def _verify(name: str, data: bytes, meta: Meta) -> None:
+    if hashlib.sha256(data).hexdigest() != meta.members[name][0]:
+        raise IndexFormatError(f"{name} does not match its checksum: it was damaged or edited.")
+
+
+def _parse_prompts(data: bytes) -> dict[str, Any]:
+    raw = _object(data, PROMPTS)
+    _only(raw, {"rules", "template"}, PROMPTS)
+    rules = _need(raw, "rules", list, PROMPTS)
+    if len(rules) > 100 or any(not isinstance(r, str) or len(r) > 20_000 for r in rules):
+        raise IndexFormatError(
+            f"{PROMPTS}: rules must be up to 100 texts of up to 20000 characters."
+        )
+    template = raw.get("template", None)
+    if template is not None and (not isinstance(template, str) or len(template) > 200_000):
+        raise IndexFormatError(f"{PROMPTS}: template must be text or null.")
+    return {"rules": list(rules), "template": template}
+
+
+def decode(source: Source, limits: Limits, meta_name: str) -> IndexData:
+    """Read, check and return a whole index.
+
+    Raises:
+        IndexFormatError: Anything is damaged, over a limit, inconsistent or not understood.
+    """
+    meta = check_container(source, limits, meta_name)
+    docs = {d.file_hash: d for d in meta.documents}
+
+    pages_by_doc: dict[str, dict[int, str]] = {h: {} for h in docs}
+    pages_data = read_member(source, PAGES, limits.max_text_bytes)
+    _verify(PAGES, pages_data, meta)
+    for where, row in _jsonl(pages_data, PAGES, limits):
+        _only(row, {"file_hash", "page", "text"}, where)
+        file_hash = _need(row, "file_hash", str, where)
+        if file_hash not in docs:
+            raise IndexFormatError(f"{where}: the document is not listed in {meta_name}.")
+        page = _need(row, "page", int, where, lo=1, hi=docs[file_hash].page_count)
+        text = _need(row, "text", str, where)
+        if not text.strip() or page in pages_by_doc[file_hash]:
+            raise IndexFormatError(f"{where}: empty text or a page listed twice.")
+        pages_by_doc[file_hash][page] = text
+    del pages_data
+    for file_hash, doc in docs.items():
+        if len(pages_by_doc[file_hash]) != doc.n_pages:
+            raise IndexFormatError(
+                f"{PAGES}: a document has a different number of pages than listed."
+            )
+
+    parents: dict[str, ParentRecord] = {}
+    if PARENTS in meta.members:
+        parent_data = read_member(source, PARENTS, limits.max_text_bytes)
+        _verify(PARENTS, parent_data, meta)
+        for where, row in _jsonl(parent_data, PARENTS, limits):
+            _only(row, {"id", "file", "file_hash", "page", "page_end", "text"}, where)
+            file_hash = _need(row, "file_hash", str, where)
+            doc = _known(docs, file_hash, row, where)
+            parent_id = _need(row, "id", str, where, max_len=512)
+            if not re.fullmatch(re.escape(file_hash) + r":\d+", parent_id) or parent_id in parents:
+                raise IndexFormatError(f"{where}: the id is malformed or repeated.")
+            page, page_end = _page_range(row, doc, where)
+            text = _need(row, "text", str, where)
+            if not text.strip():
+                raise IndexFormatError(f"{where}: empty text.")
+            parents[parent_id] = ParentRecord(parent_id, text, doc.file, file_hash, page, page_end)
+        del parent_data
+    if len(parents) != meta.n_parents:
+        raise IndexFormatError(
+            f"{PARENTS} has {len(parents)} lines; {meta_name} says {meta.n_parents}."
+        )
+
+    chunks: list[Chunk] = []
+    seen: set[str] = set()
+    used: set[str] = set()
+    chunk_data = read_member(source, CHUNKS, limits.max_text_bytes)
+    _verify(CHUNKS, chunk_data, meta)
+    for where, row in _jsonl(chunk_data, CHUNKS, limits):
+        _only(
+            row,
+            {"id", "file", "file_hash", "page", "page_end", "text", "parent_id", "child_index"},
+            where,
+        )
+        file_hash = _need(row, "file_hash", str, where)
+        doc = _known(docs, file_hash, row, where)
+        chunk_id = _need(row, "id", str, where, max_len=512)
+        page, page_end = _page_range(row, doc, where)
+        text = _need(row, "text", str, where)
+        if not text.strip() or chunk_id in seen:
+            raise IndexFormatError(f"{where}: empty text or an id used twice.")
+        seen.add(chunk_id)
+        prefix = re.escape(file_hash)
+        if "parent_id" in row or "child_index" in row:
+            parent_id = _need(row, "parent_id", str, where, max_len=512)
+            child_index = _need(row, "child_index", int, where, lo=0)
+            if parent_id not in parents:
+                raise IndexFormatError(f"{where}: its parent does not exist.")
+            if (
+                chunk_id != f"{parent_id}.{child_index}"
+                or parents[parent_id].file_hash != file_hash
+            ):
+                raise IndexFormatError(
+                    f"{where}: the id does not match its parent and child index."
+                )
+            used.add(parent_id)
+            parent = parents[parent_id]
+            chunks.append(
+                Chunk(
+                    chunk_id,
+                    parent.text,
+                    doc.file,
+                    file_hash,
+                    page,
+                    page_end,
+                    text,
+                    parent,
+                    child_index,
+                )
+            )
+        else:
+            if meta.n_parents or not re.fullmatch(prefix + r":\d+", chunk_id):
+                raise IndexFormatError(f"{where}: the id is malformed.")
+            chunks.append(Chunk(chunk_id, text, doc.file, file_hash, page, page_end, text))
+    del chunk_data
+    if len(chunks) != meta.n_chunks:
+        raise IndexFormatError(
+            f"{CHUNKS} has {len(chunks)} lines; {meta_name} says {meta.n_chunks}."
+        )
+    if used != set(parents):
+        raise IndexFormatError(f"{PARENTS}: a parent has no children.")
+    for file_hash, doc in docs.items():
+        if sum(1 for c in chunks if c.file_hash == file_hash) != doc.n_chunks:
+            raise IndexFormatError(
+                f"{CHUNKS}: a document has a different number of chunks than listed."
+            )
+        if sum(1 for p in parents.values() if p.file_hash == file_hash) != doc.n_parents:
+            raise IndexFormatError(
+                f"{PARENTS}: a document has a different number of parents than listed."
+            )
+
+    vector_data = read_member(source, VECTORS, limits.max_vector_bytes)
+    _verify(VECTORS, vector_data, meta)
+    vectors = np.frombuffer(vector_data, dtype="<f4").reshape(meta.n_chunks, meta.dimension)
+    vectors = vectors.astype(np.float32, copy=False)
+    if vectors.size and not np.isfinite(vectors).all():
+        raise IndexFormatError(f"{VECTORS} holds a value that is not a number.")
+
+    prompts = None
+    if PROMPTS in meta.members:
+        prompt_data = read_member(source, PROMPTS, limits.max_meta_bytes)
+        _verify(PROMPTS, prompt_data, meta)
+        prompts = _parse_prompts(prompt_data)
+
+    documents = [
+        LoadedPDF(
+            file=d.file,
+            file_hash=d.file_hash,
+            page_count=d.page_count,
+            pages=[
+                Page(n, pages_by_doc[d.file_hash][n]) for n in sorted(pages_by_doc[d.file_hash])
+            ],
+        )
+        for d in meta.documents
+    ]
+    return IndexData(
+        embedding_model=meta.model,
+        dimension=meta.dimension,
+        chunking=meta.chunking,
+        documents=documents,
+        chunks=chunks,
+        vectors=vectors,
+        parents=sorted(parents.values(), key=lambda p: p.id),
+        created_at=meta.created_at,
+        library_version=meta.library_version,
+        prompts=prompts,
+        current=meta.current,
+    )
+
+
+def _known(
+    docs: Mapping[str, DocMeta], file_hash: str, row: Mapping[str, Any], where: str
+) -> DocMeta:
+    if file_hash not in docs:
+        raise IndexFormatError(f"{where}: the document is not listed in the metadata.")
+    file = _file_name(_need(row, "file", str, where, max_len=255), where)
+    if file != docs[file_hash].file:
+        raise IndexFormatError(f"{where}: the file name differs from the one listed for its hash.")
+    return docs[file_hash]
+
+
+def _page_range(row: Mapping[str, Any], doc: DocMeta, where: str) -> tuple[int, int]:
+    page = _need(row, "page", int, where, lo=1, hi=doc.page_count)
+    page_end = _need(row, "page_end", int, where, lo=page, hi=doc.page_count)
+    return page, page_end
+
+
+# --- inspecting ------------------------------------------------------------------
+
+
+def summarize(
+    source: Source, limits: Limits, meta_name: str, kind: str, size_on_disk: int, path: str
+) -> IndexSummary:
+    """Describe an index file without loading its vectors or documents.
+
+    Applies the same checks as ``decode`` except those that need the content of the vectors
+    (their checksum): the size of ``vectors.f32`` is compared with the counts instead. The text
+    members are streamed through the checksum and their lines are counted, not kept.
+    """
+    meta = check_container(source, limits, meta_name)
+    counts = {PAGES: meta.n_pages, CHUNKS: meta.n_chunks, PARENTS: meta.n_parents}
+    for name, expected in counts.items():
+        if name not in meta.members:
+            continue
+        digest, lines = _stream(source, name, meta.sizes[name])
+        if digest != meta.members[name][0]:
+            raise IndexFormatError(f"{name} does not match its checksum: it was damaged or edited.")
+        if lines != expected:
+            raise IndexFormatError(f"{name} has {lines} lines; {meta_name} says {expected}.")
+    rules: list[str] = []
+    template: str | None = None
+    has_prompts = PROMPTS in meta.members
+    if has_prompts:
+        data = read_member(source, PROMPTS, limits.max_meta_bytes)
+        _verify(PROMPTS, data, meta)
+        parsed = _parse_prompts(data)
+        rules, template = parsed["rules"], parsed["template"]
+    return IndexSummary(
+        path=path,
+        kind=kind,
+        format_version=FORMAT_VERSION,
+        library_version=meta.library_version,
+        created_at=meta.created_at,
+        embedding_model=meta.model,
+        dimension=meta.dimension,
+        chunking_name=meta.chunking["name"],
+        chunking_settings=dict(meta.chunking["settings"]),
+        documents=[
+            SavedDocument(d.file, d.file_hash, d.n_pages, d.page_count, d.n_chunks, d.n_parents)
+            for d in meta.documents
+        ],
+        n_chunks=meta.n_chunks,
+        n_parents=meta.n_parents,
+        n_pages=meta.n_pages,
+        size_bytes=size_on_disk,
+        has_prompts=has_prompts,
+        prompt_rules=rules,
+        prompt_template=template,
+        has_settings=meta.current is not None,
+        settings=meta.current,
+    )
+
+
+def _stream(source: Source, name: str, size: int) -> tuple[str, int]:
+    """SHA-256 and line count of a member, read in blocks (nothing is kept)."""
+    digest = hashlib.sha256()
+    lines = total = 0
+    last = b"\n"
+    with source.open(name) as stream:
+        while block := stream.read(_BLOCK):
+            total += len(block)
+            if total > size:
+                raise IndexFormatError(f"{name} is longer than its entry says.")
+            digest.update(block)
+            lines += block.count(b"\n")
+            last = block[-1:]
+    if total != size or (total and last != b"\n"):
+        raise IndexFormatError(f"{name} is cut short or longer than its entry says.")
+    return digest.hexdigest(), lines

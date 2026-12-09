@@ -9,6 +9,8 @@ from chatboxrag.errors import (
     EmbeddingMismatchError,
     EmptyPDFError,
     EncryptedPDFError,
+    IndexExistsError,
+    IndexFormatError,
     InvalidPDFError,
     ModelError,
     ModelNotInstalledError,
@@ -17,6 +19,7 @@ from chatboxrag.errors import (
 )
 from chatboxrag.loaders import Page
 from chatboxrag.models import installed_models
+from chatboxrag.persist import inspect_index
 from chatboxrag.prompts import PROMPT_PRESETS
 from chatboxrag.types import (
     AddResult,
@@ -25,9 +28,11 @@ from chatboxrag.types import (
     CheckResult,
     ConfigChange,
     DocumentSummary,
+    IndexSummary,
     ModelInfo,
     ModelStatus,
     Recommendation,
+    SavedDocument,
     Source,
 )
 
@@ -46,6 +51,9 @@ __all__ = [
     "ConfigChange",
     "ConfigError",
     "DocumentSummary",
+    "IndexExistsError",
+    "IndexFormatError",
+    "IndexSummary",
     "EmbeddingMismatchError",
     "EmptyPDFError",
     "EncryptedPDFError",
@@ -60,9 +68,11 @@ __all__ = [
     "PDFNotFoundError",
     "RAGConfig",
     "Recommendation",
+    "SavedDocument",
     "Source",
     "TextChunk",
     "__version__",
+    "inspect_index",
     "installed_models",
     "register_chunker",
 ]

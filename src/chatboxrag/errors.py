@@ -24,6 +24,17 @@ class EmbeddingMismatchError(ChatboxRAGError):
     """Stored embeddings were made with a different embedding model."""
 
 
+class IndexFormatError(ChatboxRAGError):
+    """A saved index folder or ``.rag`` file is damaged, hostile, too big or not understood.
+
+    The message names the member, line and field, never the text of a document.
+    """
+
+
+class IndexExistsError(ChatboxRAGError, FileExistsError):
+    """The target of ``save()`` or ``export()`` exists and ``overwrite`` is false."""
+
+
 class PDFNotFoundError(ChatboxRAGError, FileNotFoundError):
     """The PDF path does not exist or is not a file."""
 

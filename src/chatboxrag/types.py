@@ -236,3 +236,120 @@ class Recommendation:
             lines += [f"  - {warning}" for warning in self.warnings]
         lines.append("Apply with: configure(**recommendation.settings); then reindex() if needed.")
         return "\n".join(lines)
+
+
+def _show(text: str, limit: int = 300) -> str:
+    """Text from a file made safe to print: control characters become ``?``."""
+    clean = "".join(ch if ch.isprintable() else "?" for ch in text)
+    return clean if len(clean) <= limit else clean[:limit] + "..."
+
+
+@dataclass(frozen=True)
+class SavedDocument:
+    """One document listed in a saved index.
+
+    Attributes:
+        file: File name of the PDF (never a path).
+        file_hash: SHA-256 of the PDF bytes.
+        n_pages: Pages with text that are stored (for ``reindex()``).
+        page_count: Pages of the original PDF.
+        n_chunks: Embedded chunks (children for ``parent_child``).
+        n_parents: Stored parents; 0 unless ``parent_child``.
+    """
+
+    file: str
+    file_hash: str
+    n_pages: int
+    page_count: int
+    n_chunks: int
+    n_parents: int = 0
+
+
+@dataclass(frozen=True)
+class IndexSummary:
+    """What a saved folder or ``.rag`` file contains, read without loading it.
+
+    ``str(summary)`` is readable. It shows file names, counts, settings and prompt rules, but
+    never document text. Prompt rules come from the file and are untrusted: control characters
+    are replaced when printed.
+
+    Attributes:
+        path: The path that was inspected.
+        kind: ``"folder"`` (``save()``) or ``"rag"`` (``export()``).
+        format_version: Version of the file format.
+        library_version: Version of the package that wrote the file.
+        created_at: When it was written (ISO text; may be empty).
+        embedding_model: Embedding model that made the vectors (a name or a class label).
+        dimension: Numbers per vector; 0 for an empty index.
+        chunking_name: Chunking method the index was built with.
+        chunking_settings: Settings of that method.
+        documents: Every document with its counts.
+        n_chunks: Total embedded chunks.
+        n_parents: Total parents (``parent_child``).
+        n_pages: Total stored pages.
+        size_bytes: Size on disk (all files of a folder, or the ``.rag`` file).
+        has_prompts: Whether prompt rules and template are included.
+        prompt_rules: The rules, if included.
+        prompt_template: The custom template, if included.
+        has_settings: Whether settings are included.
+        settings: The settings in the file (never a ``base_url``), if included.
+    """
+
+    path: str
+    kind: str
+    format_version: int
+    library_version: str
+    created_at: str
+    embedding_model: str
+    dimension: int
+    chunking_name: str
+    chunking_settings: dict[str, Any]
+    documents: list[SavedDocument]
+    n_chunks: int
+    n_parents: int
+    n_pages: int
+    size_bytes: int
+    has_prompts: bool = False
+    prompt_rules: list[str] = field(default_factory=list)
+    prompt_template: str | None = None
+    has_settings: bool = False
+    settings: dict[str, Any] | None = None
+
+    def __str__(self) -> str:
+        """Readable text without any document text."""
+        label = "saved folder" if self.kind == "folder" else ".rag export"
+        lines = [
+            f"{label}: {_show(self.path)}",
+            f"  format {self.format_version}, written by chatboxrag "
+            f"{_show(self.library_version, 40)}"
+            + (f" on {_show(self.created_at, 40)}" if self.created_at else ""),
+            f"  size on disk: {self.size_bytes:,} bytes",
+            f"  embedding model: {_show(self.embedding_model)} "
+            f"({self.dimension} numbers per vector)",
+            f"  built with chunking={_show(self.chunking_name, 60)} "
+            + " ".join(f"{k}={_show(str(v), 40)}" for k, v in self.chunking_settings.items()),
+            f"  {len(self.documents)} document(s), {self.n_pages} pages, {self.n_chunks} chunks"
+            + (f", {self.n_parents} parents" if self.n_parents else ""),
+        ]
+        for doc in self.documents:
+            parents = f", {doc.n_parents} parents" if doc.n_parents else ""
+            lines.append(
+                f"    - {_show(doc.file, 120)}  {doc.file_hash[:12]}  "
+                f"{doc.n_pages}/{doc.page_count} pages, {doc.n_chunks} chunks{parents}"
+            )
+        if self.has_prompts:
+            lines.append(f"  prompt rules: {len(self.prompt_rules)}")
+            lines += [f"    {i}. {_show(rule)}" for i, rule in enumerate(self.prompt_rules, 1)]
+            if self.prompt_template is not None:
+                lines.append(f"    custom template: yes ({len(self.prompt_template)} characters)")
+        else:
+            lines.append("  prompt rules: not included")
+        if self.has_settings and self.settings is not None:
+            config = self.settings.get("config", {})
+            lines.append(
+                "  settings: "
+                + (_show(", ".join(f"{k}={v}" for k, v in config.items())) or "none set")
+            )
+        else:
+            lines.append("  settings: not included")
+        return "\n".join(lines)

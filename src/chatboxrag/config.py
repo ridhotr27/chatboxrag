@@ -263,6 +263,21 @@ CONFIG_FIELDS = tuple(f.name for f in fields(RAGConfig))
 MODEL_SETTINGS = ("llm", "embeddings")
 
 
+def explicit_settings(config: RAGConfig) -> dict[str, Any]:
+    """The settings the user set, as plain values for a save file.
+
+    ``prompt_template`` is left out (it is saved with the prompts) and a chunker object is
+    saved by name. There is no ``base_url``: it is not a ``RAGConfig`` field and is never stored.
+    """
+    out: dict[str, Any] = {}
+    for name in CONFIG_FIELDS:
+        value = getattr(config, name)
+        if value is None or name == "prompt_template":
+            continue
+        out[name] = value if isinstance(value, str | int | float | bool) else value.name
+    return out
+
+
 def merge_config(config: RAGConfig, changes: Mapping[str, Any]) -> RAGConfig:
     """A new config with ``changes`` applied; everything else stays as it was.
 

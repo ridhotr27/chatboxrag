@@ -7,6 +7,7 @@ import sys
 import warnings
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,13 +25,20 @@ from chatboxrag.config import (
     IndexStatus,
     RAGConfig,
     context_budget_problem,
+    explicit_settings,
     format_config,
     merge_config,
     resolve,
     settings_values,
     stale_description,
 )
-from chatboxrag.errors import ChatboxRAGError, ConfigError, ModelNotInstalledError
+from chatboxrag.errors import (
+    ChatboxRAGError,
+    ConfigError,
+    EmbeddingMismatchError,
+    ModelNotInstalledError,
+)
+from chatboxrag.formats import IndexData, make_limits
 from chatboxrag.graph import (
     answer_question,
     build_graph,
@@ -60,6 +68,7 @@ from chatboxrag.models import (
     size_class,
     warn_if_remote,
 )
+from chatboxrag.persist import read_folder, write_folder
 from chatboxrag.prompts import (
     build_prompt,
     check_template,
@@ -92,6 +101,14 @@ _MODEL_SETTINGS = ("temperature", "num_ctx", "max_tokens", "seed", "keep_alive")
 _SIZE_SETTINGS = ("chunking", "chunk_size", "child_size", "parent_chunking")
 # Text sample used to guess the language, in characters.
 _LANGUAGE_SAMPLE = 20_000
+
+
+def same_model(first: str, second: str) -> bool:
+    """Whether two model labels name the same model (``name`` and ``name:latest`` are one)."""
+    prefix = "ollama:"
+    if first.startswith(prefix) and second.startswith(prefix):
+        return normalize(first[len(prefix) :]) == normalize(second[len(prefix) :])
+    return first == second
 
 
 def _label(model: object, name: str | None) -> str:
@@ -548,6 +565,163 @@ class ChatboxRAG:
         old_store.close()
         self._chunk_size_checked = False
         return self.document_info()
+
+    def save(self, path: str | Path, *, overwrite: bool = False) -> None:
+        """Write the index to a folder (SPEC §11); ``ChatboxRAG.load`` reads it back.
+
+        The folder holds the document text, the chunks, the vectors, the prompt rules and the
+        current settings in plain files (JSON, JSON lines and raw float32 numbers). Anyone who
+        can read it can read your documents. A ``base_url`` is never written. A stale index is
+        saved with both the settings it was built with and the current ones, so it is still
+        stale after loading. The folder is written aside and renamed into place, so a failure
+        leaves an existing save untouched.
+
+        Args:
+            path: The folder to create.
+            overwrite: Replace an existing save. A folder that is not a save is never replaced.
+
+        Raises:
+            IndexExistsError: The path exists and ``overwrite`` is false.
+            ConfigError: ``overwrite`` is true but the path is not a save folder.
+        """
+        write_folder(path, self._index_data(), overwrite)
+
+    @classmethod
+    def load(
+        cls,
+        path: str | Path,
+        *,
+        llm: str | BaseChatModel | None = None,
+        embeddings: str | Embeddings | None = None,
+        base_url: str | None = None,
+        prompts: str | Sequence[str] | None = None,
+        max_total_bytes: int | None = None,
+        max_text_bytes: int | None = None,
+        max_vector_bytes: int | None = None,
+        max_chunks: int | None = None,
+        **settings: Any,
+    ) -> "ChatboxRAG":
+        """Reopen an index written by ``save()``.
+
+        Everything is restored: documents, chunks, vectors, stored pages, prompt rules and
+        template, and the settings. Nothing is sent to Ollama to read the files; models are
+        checked as when creating an object. Overrides: ``llm``, ``base_url`` (never stored in
+        the folder), ``prompts`` (replaces the saved rules), any setting of ``configure()``.
+        An override that changes the index (chunking settings, ``join_pages``, ``embeddings``)
+        makes it stale, with a warning to run ``reindex()``; questions keep using the model
+        that made the vectors until then. The folder is untrusted input: it is checked fully
+        and the limits can be raised with the ``max_*`` arguments.
+
+        Raises:
+            IndexFormatError: Missing, damaged, edited, over a limit or not understood.
+            EmbeddingMismatchError: The index was built with a ready-made embeddings object
+                that cannot be recreated and a different model was asked for.
+            ConfigError: A saved or overridden setting is invalid, or ``embeddings`` is needed.
+        """
+        limits = make_limits(max_total_bytes, max_text_bytes, max_vector_bytes, max_chunks)
+        chat = cls._from_data(
+            read_folder(path, limits), llm, embeddings, base_url, prompts, settings
+        )
+        chat._warn_stale(stacklevel=3)
+        return chat
+
+    @classmethod
+    def _from_data(
+        cls,
+        data: IndexData,
+        llm: str | BaseChatModel | None,
+        embeddings: str | Embeddings | None,
+        base_url: str | None,
+        prompts: str | Sequence[str] | None,
+        settings: dict[str, Any],
+    ) -> "ChatboxRAG":
+        """Build an object around checked index data (used by ``load``)."""
+        saved = data.current or {}
+        template = (data.prompts or {}).get("template")
+        wanted: dict[str, Any] = dict(saved.get("config", {}))
+        if template is not None:
+            wanted["prompt_template"] = template
+        # Saved values first, then the overrides, validated together (an override can fix a
+        # saved value, such as the name of a chunker that is not registered here).
+        config = merge_config(RAGConfig(), {**wanted, **settings})
+
+        saved_llm = saved.get("llm")
+        if llm is None:
+            llm = saved_llm if saved_llm and saved_llm.startswith("ollama:") else DEFAULT_LLM
+            if saved_llm and llm != saved_llm:
+                warnings.warn(
+                    f"the index was saved with {saved_llm}, which cannot be restored; using "
+                    f"{DEFAULT_LLM}. Pass llm=... to choose another.",
+                    UserWarning,
+                    stacklevel=4,
+                )
+        built = data.embedding_model
+        target = embeddings
+        if target is None:
+            target = saved.get("embeddings", built)
+            if not target.startswith("ollama:"):
+                if not same_model(target, built):
+                    target = built
+                if not target.startswith("ollama:"):
+                    raise ConfigError(
+                        f"the index was built with {built}, a ready-made object that cannot be "
+                        "restored from a file. Pass embeddings=<the same model>."
+                    )
+        target_label = _label(target, parse_model_name(target) if isinstance(target, str) else None)
+        if same_model(target_label, built):
+            built_arg: str | Embeddings = target
+        elif built.startswith("ollama:"):
+            built_arg = built
+        else:
+            raise EmbeddingMismatchError(
+                f"the index was built with {built}, a ready-made object that cannot be recreated, "
+                f"so it cannot answer questions with {target_label}. Load with "
+                "embeddings=<the same model>, then call reindex() to switch to the new one."
+            )
+        chat = cls(llm, built_arg, config, base_url)
+        chat._restore(data)
+        if built_arg is not target:
+            chat.configure(embeddings=target)
+        rules = (
+            normalize_rules(prompts)
+            if prompts is not None
+            else (data.prompts or {}).get("rules", [])
+        )
+        for rule in rules:
+            chat.add_prompt(rule)
+        return chat
+
+    def _restore(self, data: IndexData) -> None:
+        """Fill the (empty) store with checked index data."""
+        rows: dict[str, list[int]] = {}
+        for i, chunk in enumerate(data.chunks):
+            rows.setdefault(chunk.file_hash, []).append(i)
+        for doc in data.documents:
+            picked = rows[doc.file_hash]
+            self._store.add([data.chunks[i] for i in picked], data.vectors[picked].tolist(), [doc])
+        if data.chunks:
+            self._store.set_chunking_info(data.chunking)
+            self._store.set_embedding_model(self._embeddings_label)
+
+    def _index_data(self) -> IndexData:
+        """The index as plain data for ``save()``."""
+        chunks, vectors, parents = self._store.snapshot()
+        return IndexData(
+            embedding_model=self._store.embedding_model() or self._embeddings_label,
+            dimension=int(vectors.shape[1]) if chunks else 0,
+            chunking=self._store.chunking_info() or chunking_info(self._chunker),
+            documents=self._store.stored_documents(),
+            chunks=chunks,
+            vectors=vectors,
+            parents=parents,
+            created_at=datetime.now(UTC).isoformat(timespec="seconds"),
+            prompts={"rules": list(self._rules), "template": self._template},
+            current={
+                "llm": self._model_label,
+                "embeddings": self._target_label,
+                "config": explicit_settings(self._config),
+            },
+        )
 
     def recommend(self, query_style: str = "factual") -> Recommendation:
         """Advice on chunk size, overlap and ``top_k`` (rule-based, not applied).

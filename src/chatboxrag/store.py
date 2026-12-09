@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
 
 import chromadb
+import numpy as np
 from chromadb.api.types import Where
 from chromadb.config import Settings
 
@@ -323,6 +324,47 @@ class ChromaStore:
         self._client.delete_collection(self._collection.name)
         self._parents.clear()
         self._pages.clear()
+
+    def snapshot(self) -> tuple[list[Chunk], np.ndarray, list[ParentRecord]]:
+        """Every stored chunk with its vector, and every parent, in a stable order.
+
+        Chunks are ordered by document (file name, then hash), then by chunk index
+        (parent index, then child index). Row ``i`` of the array belongs to chunk ``i``.
+        The array has shape ``(n_chunks, dimension)``; it is empty when nothing is stored.
+        """
+        got = self._collection.get(include=["documents", "metadatas", "embeddings"])
+        ids, texts, metas = got["ids"], got["documents"], got["metadatas"]
+        vectors = got["embeddings"]
+        if not ids or texts is None or metas is None or vectors is None:
+            return [], np.zeros((0, 0), dtype=np.float32), []
+        rank = {doc.file_hash: i for i, doc in enumerate(self.stored_documents())}
+
+        def order(chunk_id: str) -> tuple[int, ...]:
+            file_hash, _, rest = chunk_id.partition(":")
+            return (rank.get(file_hash, len(rank)), *(int(p) for p in rest.split(".")))
+
+        chunks: list[Chunk] = []
+        sequence = sorted(range(len(ids)), key=lambda i: order(ids[i]))
+        for i in sequence:
+            meta = metas[i]
+            parent = self._parents.get(str(meta["parent_id"])) if "parent_id" in meta else None
+            text = str(texts[i])
+            chunks.append(
+                Chunk(
+                    id=ids[i],
+                    text=text if parent is None else parent.text,
+                    file=str(meta["file"]),
+                    file_hash=str(meta["file_hash"]),
+                    page=int(cast(int, meta["page"])),
+                    page_end=int(cast(int, meta["page_end"])),
+                    embed_text=text,
+                    parent=parent,
+                    child_index=int(cast(int, meta["child_index"])) if parent else None,
+                )
+            )
+        ordered = np.asarray(vectors, dtype=np.float32)[sequence]
+        parents = sorted(self._parents.values(), key=lambda p: order(p.id))
+        return chunks, ordered, parents
 
     def parents(self) -> list[ParentRecord]:
         """All stored parents, sorted by ID."""
