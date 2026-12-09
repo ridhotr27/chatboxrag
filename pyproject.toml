@@ -13,13 +13,12 @@ license-files = ["LICENSE"]
 authors = [{ name = "Ridho Trivonanda" }]
 keywords = ["rag", "pdf", "llm", "ollama", "chroma", "langchain"]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Typing :: Typed",
@@ -43,7 +42,13 @@ dev = [
     "ruff>=0.17",
     "mypy>=2.4",
     "build>=1.6",
+    "twine>=6",
 ]
+
+[project.urls]
+Repository = "https://github.com/ridhotr27/chatboxrag"
+Issues = "https://github.com/ridhotr27/chatboxrag/issues"
+Changelog = "https://github.com/ridhotr27/chatboxrag/blob/main/CHANGELOG.md"
 
 [tool.hatch.version]
 path = "src/chatboxrag/__init__.py"
@@ -52,8 +57,16 @@ path = "src/chatboxrag/__init__.py"
 packages = ["src/chatboxrag"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/chatboxrag", "tests", "docs", "README.md", "LICENSE"]
-exclude = ["tests/data/private"]
+include = ["src/chatboxrag", "tests", "docs", "README.md", "LICENSE", "CHANGELOG.md"]
+exclude = [
+    "tests/data/private",
+    "evals",
+    ".claude",
+    "**/__pycache__",
+    "**/.DS_Store",
+    "*.rag",
+    "*.xlsx",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
