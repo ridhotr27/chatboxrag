@@ -15,10 +15,12 @@ from langgraph.graph.state import CompiledStateGraph
 from langsmith import tracing_context
 
 from chatboxrag.prompts import build_prompt
-from chatboxrag.store import VectorStore
+from chatboxrag.store import SearchHit, VectorStore
 from chatboxrag.types import Answer, AnswerStream, Source
 
 NO_ANSWER_TEXT = "I don't know based on the document."
+# Upper limit on children searched per question with parent_child.
+MAX_CANDIDATES = 100
 
 
 class _State(TypedDict):
@@ -33,6 +35,11 @@ class _State(TypedDict):
 QueryGraph = CompiledStateGraph[_State, None, _State, _State]
 
 
+def candidate_count(k: int) -> int:
+    """Children searched for ``k`` parents: enough for several hits per parent."""
+    return min(max(3 * k, 10), MAX_CANDIDATES)
+
+
 def retrieve_sources(
     store: VectorStore,
     embeddings: Embeddings,
@@ -41,12 +48,42 @@ def retrieve_sources(
     k: int,
     files: Sequence[str] | None = None,
 ) -> list[Source]:
-    """Embed the question and return the closest chunks, best first."""
+    """Embed the question and return the closest chunks, best first.
+
+    With ``parent_child``, children are searched and grouped by parent: ``k`` counts
+    parents, and each parent has the score of its best child.
+    """
     vector = embeddings.embed_query(question)
-    return [
-        Source(hit.chunk.file, hit.chunk.page, hit.chunk.text, hit.score)
-        for hit in store.search(vector, k=k, files=files)
-    ]
+    if not store.has_parents():
+        return [
+            Source(hit.chunk.file, hit.chunk.page, hit.chunk.text, hit.score, hit.chunk.page_end)
+            for hit in store.search(vector, k=k, files=files)
+        ]
+
+    # Hits arrive best first, so the first hit of each parent is its best child.
+    best: dict[str, SearchHit] = {}
+    for hit in store.search(vector, k=candidate_count(k), files=files):
+        key = hit.chunk.id if hit.chunk.parent is None else hit.chunk.parent.id
+        best.setdefault(key, hit)
+    sources = []
+    for hit in list(best.values())[:k]:
+        parent = hit.chunk.parent
+        page, page_end = (
+            (hit.chunk.page, hit.chunk.page_end)
+            if parent is None
+            else (parent.page, parent.page_end)
+        )
+        sources.append(
+            Source(
+                file=hit.chunk.file,
+                page=page,
+                text=hit.chunk.text,
+                score=hit.score,
+                page_end=page_end,
+                matched_text=None if parent is None else hit.chunk.embed_text,
+            )
+        )
+    return sources
 
 
 def select_sources(
@@ -71,7 +108,7 @@ def build_graph(
     embeddings: Embeddings,
     llm: BaseChatModel,
     *,
-    top_k: int = 3,
+    top_k: int = 4,
     min_score: float | None = None,
 ) -> QueryGraph:
     """Build the query graph for one set of models and settings.

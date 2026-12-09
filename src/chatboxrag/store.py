@@ -8,13 +8,13 @@ import uuid
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 import chromadb
 from chromadb.api.types import Where
 from chromadb.config import Settings
 
-from chatboxrag.chunking import Chunk
+from chatboxrag.chunking import Chunk, ParentRecord
 from chatboxrag.errors import ConfigError
 
 
@@ -118,9 +118,25 @@ class VectorStore(Protocol):
         """Return the number of stored chunks."""
         ...
 
+    def chunking_info(self) -> dict[str, Any] | None:
+        """Name and settings of the chunker that built the index, if recorded."""
+        ...
+
+    def set_chunking_info(self, info: dict[str, Any]) -> None:
+        """Record the chunker name and settings with the index."""
+        ...
+
+    def has_parents(self) -> bool:
+        """Whether the stored chunks are children of separately stored parents."""
+        ...
+
 
 class ChromaStore:
-    """In-memory Chroma implementation of ``VectorStore`` using cosine distance."""
+    """In-memory Chroma implementation of ``VectorStore`` using cosine distance.
+
+    Only embedded chunks go into Chroma. Parents of ``parent_child`` are plain text
+    in a dict keyed by parent ID (saved as ``parents.jsonl``, SPEC §11).
+    """
 
     def __init__(self) -> None:
         """Create an empty in-memory store."""
@@ -131,6 +147,9 @@ class ChromaStore:
             configuration={"hnsw": {"space": "cosine"}},
             embedding_function=None,
         )
+        # Index metadata; written to index.json once save() exists (SPEC §11).
+        self._chunking: dict[str, Any] | None = None
+        self._parents: dict[str, ParentRecord] = {}
 
     def add(self, chunks: Sequence[Chunk], embeddings: Sequence[Sequence[float]]) -> None:
         """Store chunks, replacing earlier chunks of the same documents.
@@ -143,26 +162,32 @@ class ChromaStore:
         if not chunks:
             return
 
+        hashes = {chunk.file_hash for chunk in chunks}
         old_ids: set[str] = set()
-        for file_hash in {chunk.file_hash for chunk in chunks}:
+        for file_hash in hashes:
             old_ids.update(self._collection.get(where={"file_hash": file_hash}, include=[])["ids"])
+        old_parents = {pid for pid, p in self._parents.items() if p.file_hash in hashes}
 
         size = self._client.get_max_batch_size()
         for start in range(0, len(chunks), size):
             batch = chunks[start : start + size]
             self._collection.upsert(
                 ids=[c.id for c in batch],
-                documents=[c.text for c in batch],
-                metadatas=[
-                    {"file": c.file, "file_hash": c.file_hash, "page": c.page} for c in batch
-                ],
+                # A child keeps its own (embedded) text; its parent's is in self._parents.
+                documents=[c.text if c.parent is None else c.embed_text for c in batch],
+                metadatas=[_metadata(c) for c in batch],
                 embeddings=_as_vectors(embeddings[start : start + size]),
             )
+
+        new_parents = {c.parent.id: c.parent for c in chunks if c.parent is not None}
+        self._parents.update(new_parents)
 
         # Delete leftovers only after writing, so a failed write keeps the old data.
         stale = old_ids - {chunk.id for chunk in chunks}
         if stale:
             self._collection.delete(ids=sorted(stale))
+        for parent_id in old_parents - set(new_parents):
+            del self._parents[parent_id]
 
     def search(
         self,
@@ -199,21 +224,26 @@ class ChromaStore:
             result["distances"],
         )
         assert documents is not None and metadatas is not None and distances is not None
-        return [
-            SearchHit(
-                chunk=Chunk(
-                    id=chunk_id,
-                    text=text,
-                    file=str(meta["file"]),
-                    file_hash=str(meta["file_hash"]),
-                    page=int(str(meta["page"])),
-                ),
-                score=1.0 - distance,
+        hits = []
+        for chunk_id, text, meta, distance in zip(
+            result["ids"][0], documents[0], metadatas[0], distances[0], strict=True
+        ):
+            parent_id = meta.get("parent_id")
+            parent = None if parent_id is None else self._parents.get(str(parent_id))
+            child_index = meta.get("child_index")
+            chunk = Chunk(
+                id=chunk_id,
+                text=text if parent is None else parent.text,
+                file=str(meta["file"]),
+                file_hash=str(meta["file_hash"]),
+                page=int(str(meta["page"])),
+                page_end=int(str(meta.get("page_end", meta["page"]))),
+                embed_text=text,
+                parent=parent,
+                child_index=None if child_index is None else int(str(child_index)),
             )
-            for chunk_id, text, meta, distance in zip(
-                result["ids"][0], documents[0], metadatas[0], distances[0], strict=True
-            )
-        ]
+            hits.append(SearchHit(chunk=chunk, score=1.0 - distance))
+        return hits
 
     def documents(self) -> list[DocumentInfo]:
         """List the indexed documents, sorted by file name."""
@@ -225,12 +255,44 @@ class ChromaStore:
         ]
 
     def remove(self, file_hash: str) -> None:
-        """Delete all chunks of one document; unknown hashes are ignored."""
+        """Delete all chunks and parents of one document; unknown hashes are ignored."""
         self._collection.delete(where={"file_hash": file_hash})
+        for parent_id in [pid for pid, p in self._parents.items() if p.file_hash == file_hash]:
+            del self._parents[parent_id]
+
+    def parents(self) -> list[ParentRecord]:
+        """All stored parents, sorted by ID."""
+        return [self._parents[pid] for pid in sorted(self._parents)]
+
+    def has_parents(self) -> bool:
+        """Whether the stored chunks are children of separately stored parents."""
+        return bool(self._parents)
 
     def count(self) -> int:
         """Return the number of stored chunks."""
         return self._collection.count()
+
+    def chunking_info(self) -> dict[str, Any] | None:
+        """Name and settings of the chunker that built the index, if recorded."""
+        return None if self._chunking is None else dict(self._chunking)
+
+    def set_chunking_info(self, info: dict[str, Any]) -> None:
+        """Record the chunker name and settings with the index."""
+        self._chunking = dict(info)
+
+
+def _metadata(chunk: Chunk) -> dict[str, str | int]:
+    """Chroma metadata of a chunk (Chroma does not accept ``None`` values)."""
+    meta: dict[str, str | int] = {
+        "file": chunk.file,
+        "file_hash": chunk.file_hash,
+        "page": chunk.page,
+        "page_end": chunk.page_end,
+    }
+    if chunk.parent is not None and chunk.child_index is not None:
+        meta["parent_id"] = chunk.parent.id
+        meta["child_index"] = chunk.child_index
+    return meta
 
 
 def _as_vectors(embeddings: Sequence[Sequence[float]]) -> list[Sequence[float] | Sequence[int]]:

@@ -39,7 +39,7 @@ Run `pytest`, `ruff` and `mypy` after every change and fix failures before repor
 - No pickle anywhere (exports use JSON lines and `.npy` saved with `allow_pickle=False`).
 - Library code does not `print`. Use `logging`. Only `Recommendation.explain()` returns text for display.
 - Keep `chat.py` a thin facade. Logic goes in the other modules, as pure functions where possible (`recommend.py` must be testable without any model).
-- Every chunk carries metadata `file`, `file_hash`, `page` and the ID `{file_hash}:{chunk_index}`. Do not break this, export/remove/dedup depend on it.
+- Every chunk carries metadata `file`, `file_hash`, `page`, `page_end` and the ID `{file_hash}:{chunk_index}`; `parent_child` children use `{file_hash}:{parent_index}.{child_index}` plus `parent_id` and `child_index`, and their parents are stored as plain text keyed by `parent_id`. Do not break this, export/remove/dedup depend on it.
 - Setting precedence: explicit user setting > recommendation > fallback.
 - Treat PDF text as untrusted input; it goes into the prompt.
 
@@ -59,7 +59,7 @@ Run `pytest`, `ruff` and `mypy` after every change and fix failures before repor
 
 ## Gotchas
 
-- Changing `chunk_size`, `chunk_overlap` or `embeddings` makes the stored index out of date: `configure()` must flag `needs_reindex`, and `reindex()` rebuilds it.
+- Changing `chunk_size`, `chunk_overlap`, `embeddings` or any chunking setting (`chunking`, `join_pages`, `min_chunk_chars`, `group_size`, `overlap_paragraphs`, `overlap_sentences`, `child_size`, `child_overlap`, `parent_chunking`) makes the stored index out of date: `configure()` must flag `needs_reindex`, and `reindex()` rebuilds it.
 - The question and the chunks must use the same embedding model. `nomic-embed-text` needs `search_query:` / `search_document:` prefixes (verify against its model card).
 - Always set the Ollama context length (`num_ctx`) explicitly; the default can silently truncate chunks.
 - A model name without a tag means `:latest`. `ollama:qwen2:0.5b` has a colon in the model part.

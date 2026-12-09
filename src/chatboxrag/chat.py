@@ -2,14 +2,22 @@
 
 import logging
 import math
+import warnings
 from collections.abc import Sequence
 from pathlib import Path
 
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models import BaseChatModel
 
-from chatboxrag.chunking import chunk_pdf
-from chatboxrag.config import RAGConfig, resolve
+from chatboxrag.chunking import (
+    CHUNK_SETTING_NAMES,
+    chunk_pdf,
+    chunking_info,
+    embedded_size,
+    ignored_settings,
+    make_chunker,
+)
+from chatboxrag.config import RAGConfig, context_budget_problem, resolve
 from chatboxrag.errors import ChatboxRAGError, ConfigError
 from chatboxrag.graph import (
     answer_question,
@@ -98,7 +106,10 @@ class ChatboxRAG:
         self._checker = ModelChecker(url, llm_name, embeddings_name, self._settings.llm_size_class)
         self._chunk_size_checked = False
 
+        self._chunker = make_chunker(self._settings.chunking, self._settings.chunk)
+        self._warn_chunk_settings(config)
         self._store = ChromaStore()
+        self._store.set_chunking_info(chunking_info(self._chunker))
         self._graph = build_graph(
             self._store,
             self._embeddings,
@@ -153,8 +164,8 @@ class ChatboxRAG:
         for doc, step in zip(docs, plan, strict=True):
             if step.status == "skipped":
                 continue
-            chunks = chunk_pdf(doc, self._settings.chunk_size, self._settings.chunk_overlap)
-            vectors = self._embeddings.embed_documents([chunk.text for chunk in chunks])
+            chunks = chunk_pdf(doc, self._chunker)
+            vectors = self._embeddings.embed_documents([chunk.embed_text for chunk in chunks])
             new_chunks.append((chunks, vectors))
 
         # Write new data first, then drop what it replaced.
@@ -368,16 +379,30 @@ class ChatboxRAG:
             return  # not available yet; try again at the next add()
         self._chunk_size_checked = True
         context = context or embeddings.definition.max_tokens
+        # Only embedded text must fit: for parent_child that is a child, not a parent.
+        size = embedded_size(self._chunker, self._settings.chunk)
+        name = "chunk_size" if size == self._settings.chunk_size else "child_size"
         # 3 characters per token is a cautious estimate.
-        if context and math.ceil(self._settings.chunk_size / 3) > context:
+        if context and math.ceil(size / 3) > context:
             logger.warning(
-                "chunk_size %d may not fit embedding model %s (context %d tokens); "
-                "use about %d or less",
-                self._settings.chunk_size,
+                "%s %d may not fit embedding model %s (context %d tokens); use about %d or less",
+                name,
+                size,
                 embeddings.model,
                 context,
                 context * 3,
             )
+
+    def _warn_chunk_settings(self, config: RAGConfig) -> None:
+        """Warn about chunking settings the method ignores and an over-full context."""
+        chunking = self._settings.chunking
+        label = repr(chunking) if isinstance(chunking, str) else "a Chunker object"
+        explicit = [name for name in CHUNK_SETTING_NAMES if getattr(config, name) is not None]
+        for name in ignored_settings(chunking, self._chunker, explicit):
+            warnings.warn(f"{name} is ignored by chunking={label}", UserWarning, stacklevel=3)
+        problem = context_budget_problem(self._settings)
+        if problem:
+            warnings.warn(problem, UserWarning, stacklevel=3)
 
     @staticmethod
     def _warn_ignored(config: RAGConfig, llm: str | None, embeddings: str | None) -> None:

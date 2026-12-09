@@ -13,15 +13,27 @@ class Source:
 
     Attributes:
         file: Name of the PDF.
-        page: 1-based page number in that PDF.
+        page: 1-based page number in that PDF where the chunk starts.
         text: Full text of the chunk. It comes from the PDF and is untrusted.
         score: Cosine similarity to the question, -1 to 1 (higher is closer).
+        page_end: Page where the chunk ends; the same as ``page`` unless the chunk
+            spans pages (possible with ``join_pages``). Filled from ``page`` if omitted.
+        matched_text: With ``parent_child``: the text of the best-matching child,
+            which decided the score; ``text`` is then the whole parent. ``None``
+            for the other chunking methods.
     """
 
     file: str
     page: int
     text: str
     score: float
+    page_end: int | None = None
+    matched_text: str | None = None
+
+    def __post_init__(self) -> None:
+        """Default ``page_end`` to ``page``."""
+        if self.page_end is None:
+            object.__setattr__(self, "page_end", self.page)
 
 
 @dataclass(frozen=True)

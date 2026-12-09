@@ -1,6 +1,7 @@
 """ChatboxRAG: ask questions about your PDFs with a local LLM and RAG."""
 
 from chatboxrag.chat import ChatboxRAG
+from chatboxrag.chunking import CHUNKERS, Chunker, ChunkSettings, TextChunk, register_chunker
 from chatboxrag.config import RAGConfig
 from chatboxrag.errors import (
     ChatboxRAGError,
@@ -14,6 +15,7 @@ from chatboxrag.errors import (
     OllamaUnreachableError,
     PDFNotFoundError,
 )
+from chatboxrag.loaders import Page
 from chatboxrag.models import installed_models
 from chatboxrag.prompts import PROMPT_PRESETS
 from chatboxrag.types import (
@@ -32,9 +34,12 @@ __all__ = [
     "AddResult",
     "Answer",
     "AnswerStream",
+    "CHUNKERS",
     "ChatboxRAG",
     "ChatboxRAGError",
     "CheckResult",
+    "ChunkSettings",
+    "Chunker",
     "ConfigError",
     "EmbeddingMismatchError",
     "EmptyPDFError",
@@ -45,10 +50,13 @@ __all__ = [
     "ModelNotInstalledError",
     "ModelStatus",
     "OllamaUnreachableError",
+    "Page",
     "PROMPT_PRESETS",
     "PDFNotFoundError",
     "RAGConfig",
     "Source",
+    "TextChunk",
     "__version__",
     "installed_models",
+    "register_chunker",
 ]

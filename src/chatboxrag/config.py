@@ -1,20 +1,39 @@
 """Configuration dataclass and settings."""
 
+import math
 from dataclasses import dataclass
 from typing import get_args
 
+from chatboxrag.chunking import (
+    CHUNK_SIZE,
+    CHUNKING,
+    GROUP_SIZE,
+    JOIN_PAGES,
+    METHOD_DEFAULTS,
+    OVERLAP_PARAGRAPHS,
+    OVERLAP_SENTENCES,
+    PARENT_CHUNKING,
+    Chunker,
+    ChunkSettings,
+    check_chunking,
+    check_parent_child,
+    default_child_overlap,
+    default_child_size,
+    default_min_chunk_chars,
+    default_overlap,
+)
 from chatboxrag.errors import ConfigError
 from chatboxrag.prompts import check_template
 from chatboxrag.types import SizeClass
 
-# Hard-coded fallbacks (SPEC §6).
-CHUNK_SIZE = 1400
-CHUNK_OVERLAP = 170
-TOP_K = 3
+# Hard-coded fallbacks (SPEC §6). Chunking fallbacks live in chunking.py.
+TOP_K = 4
 TEMPERATURE = 0.0
 NUM_CTX = 4096
 MAX_TOKENS = 256
 KEEP_ALIVE = 1800  # seconds
+# Tokens kept for the prompt's own text in the context budget (SPEC §7).
+PROMPT_OVERHEAD = 150
 
 
 @dataclass(frozen=True)
@@ -22,9 +41,20 @@ class RAGConfig:
     """Settings chosen by the user. ``None`` means "not set": the fallback is used.
 
     Attributes:
-        chunk_size: Maximum chunk length in characters.
-        chunk_overlap: Maximum overlap between chunks in characters.
-        top_k: Number of chunks given to the model.
+        chunk_size: Maximum chunk length in characters, in every chunking method.
+        chunk_overlap: Characters shared by neighbouring chunks (``recursive``).
+        chunking: ``"recursive"``, ``"paragraph"``, ``"paragraph_group"``, another
+            registered name, or a ``Chunker`` object.
+        join_pages: Join pages before splitting, so a chunk may span pages.
+        min_chunk_chars: Paragraphs shorter than this are joined to a neighbour.
+        group_size: Paragraphs per chunk for ``paragraph_group``.
+        overlap_paragraphs: Paragraphs repeated in the next group.
+        overlap_sentences: Sentences repeated when a long paragraph is split.
+        child_size: Maximum child length for ``parent_child``.
+        child_overlap: Characters shared by neighbouring children (``parent_child``).
+        parent_chunking: How ``parent_child`` builds parents: ``"recursive"`` or
+            ``"paragraph"``.
+        top_k: Number of chunks (for ``parent_child``: parents) given to the model.
         min_score: Minimum similarity (-1 to 1) needed to answer; ``None`` is off.
         temperature: Randomness of the model.
         num_ctx: Context window sent to Ollama.
@@ -38,6 +68,15 @@ class RAGConfig:
 
     chunk_size: int | None = None
     chunk_overlap: int | None = None
+    chunking: str | Chunker | None = None
+    join_pages: bool | None = None
+    min_chunk_chars: int | None = None
+    group_size: int | None = None
+    overlap_paragraphs: int | None = None
+    overlap_sentences: int | None = None
+    child_size: int | None = None
+    child_overlap: int | None = None
+    parent_chunking: str | None = None
     top_k: int | None = None
     min_score: float | None = None
     temperature: float | None = None
@@ -54,7 +93,7 @@ class RAGConfig:
         Raises:
             ConfigError: A setting is out of range.
         """
-        for name in ("chunk_size", "top_k", "num_ctx", "max_tokens"):
+        for name in ("top_k", "num_ctx", "max_tokens"):
             value = getattr(self, name)
             if value is not None and value <= 0:
                 raise ConfigError(f"{name} must be positive, got {value}.")
@@ -75,12 +114,56 @@ class RAGConfig:
             )
         if self.prompt_template is not None:
             check_template(self.prompt_template)
-        size = CHUNK_SIZE if self.chunk_size is None else self.chunk_size
-        if self.chunk_overlap is not None and not 0 <= self.chunk_overlap < size:
-            raise ConfigError(
-                f"chunk_overlap must be at least 0 and smaller than chunk_size ({size}), "
-                f"got {self.chunk_overlap}."
-            )
+        if self.chunking is not None:
+            check_chunking(self.chunking)
+        chunk_settings(self)  # validates the chunking values together
+
+
+def _method_default(config: RAGConfig, name: str, fallback: int) -> int:
+    """A fallback that depends on the chosen method (SPEC §6), else the global one."""
+    method = config.chunking if isinstance(config.chunking, str) else None
+    return METHOD_DEFAULTS.get(method or "", {}).get(name, fallback)
+
+
+def chunk_settings(config: RAGConfig) -> ChunkSettings:
+    """Resolve the chunking values; unset ones get fallbacks that fit ``chunk_size``.
+
+    Raises:
+        ConfigError: A value or combination is invalid.
+    """
+    size = config.chunk_size
+    if size is not None and (isinstance(size, bool) or not isinstance(size, int) or size <= 0):
+        raise ConfigError(f"chunk_size must be positive, got {size}.")
+    size = _method_default(config, "chunk_size", CHUNK_SIZE) if size is None else size
+    c = config
+    child = c.child_size
+    if child is None:
+        child = default_child_size(size)
+    child_overlap = c.child_overlap
+    if child_overlap is None:
+        # A wrong child_size type is reported by ChunkSettings, not here.
+        valid = isinstance(child, int) and not isinstance(child, bool)
+        child_overlap = default_child_overlap(child) if valid else 0
+    # Values are passed on unchanged, so ChunkSettings rejects wrong types.
+    settings = ChunkSettings(
+        chunk_size=size,
+        chunk_overlap=default_overlap(size) if c.chunk_overlap is None else c.chunk_overlap,
+        join_pages=JOIN_PAGES if c.join_pages is None else c.join_pages,
+        min_chunk_chars=(
+            default_min_chunk_chars(size) if c.min_chunk_chars is None else c.min_chunk_chars
+        ),
+        group_size=GROUP_SIZE if c.group_size is None else c.group_size,
+        overlap_paragraphs=(
+            OVERLAP_PARAGRAPHS if c.overlap_paragraphs is None else c.overlap_paragraphs
+        ),
+        overlap_sentences=OVERLAP_SENTENCES if c.overlap_sentences is None else c.overlap_sentences,
+        child_size=child,
+        child_overlap=child_overlap,
+        parent_chunking=PARENT_CHUNKING if c.parent_chunking is None else c.parent_chunking,
+    )
+    if c.chunking == "parent_child":
+        check_parent_child(settings)
+    return settings
 
 
 @dataclass(frozen=True)
@@ -89,6 +172,8 @@ class Settings:
 
     chunk_size: int
     chunk_overlap: int
+    chunking: str | Chunker
+    chunk: ChunkSettings
     top_k: int
     min_score: float | None
     temperature: float
@@ -102,15 +187,13 @@ class Settings:
 
 def resolve(config: RAGConfig) -> Settings:
     """Fill every unset value with its fallback."""
-    chunk_size = CHUNK_SIZE if config.chunk_size is None else config.chunk_size
-    # An unset overlap shrinks with a small chunk_size so the pair stays valid.
-    overlap = config.chunk_overlap
-    if overlap is None:
-        overlap = min(CHUNK_OVERLAP, chunk_size // 8)
+    chunk = chunk_settings(config)
     return Settings(
-        chunk_size=chunk_size,
-        chunk_overlap=overlap,
-        top_k=TOP_K if config.top_k is None else config.top_k,
+        chunk_size=chunk.chunk_size,
+        chunk_overlap=chunk.chunk_overlap,
+        chunking=CHUNKING if config.chunking is None else config.chunking,
+        chunk=chunk,
+        top_k=_method_default(config, "top_k", TOP_K) if config.top_k is None else config.top_k,
         min_score=config.min_score,
         temperature=TEMPERATURE if config.temperature is None else config.temperature,
         num_ctx=NUM_CTX if config.num_ctx is None else config.num_ctx,
@@ -119,4 +202,21 @@ def resolve(config: RAGConfig) -> Settings:
         keep_alive=KEEP_ALIVE if config.keep_alive is None else config.keep_alive,
         llm_size_class=config.llm_size_class,
         prompt_template=config.prompt_template,
+    )
+
+
+def context_budget_problem(settings: Settings) -> str | None:
+    """Explain why the retrieved text may not fit ``num_ctx``, or ``None`` if it fits.
+
+    Estimate: ``top_k`` chunks of ``chunk_size`` characters at 3 characters per token,
+    against ``num_ctx`` minus the prompt overhead and ``max_tokens``.
+    """
+    needed = math.ceil(settings.top_k * settings.chunk_size / 3)
+    usable = settings.num_ctx - PROMPT_OVERHEAD - settings.max_tokens
+    if needed <= usable:
+        return None
+    return (
+        f"top_k ({settings.top_k}) x chunk_size ({settings.chunk_size}) is about {needed} "
+        f"tokens, more than the {usable} left in num_ctx ({settings.num_ctx}) after the "
+        f"prompt and max_tokens; lower top_k or chunk_size, or raise num_ctx."
     )
