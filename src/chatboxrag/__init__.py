@@ -9,11 +9,22 @@ from chatboxrag.errors import (
     EmptyPDFError,
     EncryptedPDFError,
     InvalidPDFError,
+    ModelError,
     ModelNotInstalledError,
     OllamaUnreachableError,
     PDFNotFoundError,
 )
-from chatboxrag.types import AddResult, Answer, AnswerStream, Source
+from chatboxrag.models import installed_models
+from chatboxrag.prompts import PROMPT_PRESETS
+from chatboxrag.types import (
+    AddResult,
+    Answer,
+    AnswerStream,
+    CheckResult,
+    ModelInfo,
+    ModelStatus,
+    Source,
+)
 
 __version__ = "0.1.0.dev0"
 
@@ -23,15 +34,21 @@ __all__ = [
     "AnswerStream",
     "ChatboxRAG",
     "ChatboxRAGError",
+    "CheckResult",
     "ConfigError",
     "EmbeddingMismatchError",
     "EmptyPDFError",
     "EncryptedPDFError",
     "InvalidPDFError",
+    "ModelError",
+    "ModelInfo",
     "ModelNotInstalledError",
+    "ModelStatus",
     "OllamaUnreachableError",
+    "PROMPT_PRESETS",
     "PDFNotFoundError",
     "RAGConfig",
     "Source",
     "__version__",
+    "installed_models",
 ]

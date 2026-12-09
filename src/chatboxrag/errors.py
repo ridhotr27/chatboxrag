@@ -35,3 +35,7 @@ class EmptyPDFError(ChatboxRAGError):
 
 class EncryptedPDFError(EmptyPDFError):
     """The PDF is encrypted, so its text is not read."""
+
+
+class ModelError(ChatboxRAGError):
+    """Ollama reported a failure other than the ones above."""

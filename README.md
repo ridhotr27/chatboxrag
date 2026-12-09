@@ -2,7 +2,7 @@
 
 > Work in progress. Not usable yet.
 
-A Python library for asking questions about your PDF files. It uses a local LLM through [Ollama](https://ollama.com) and retrieval-augmented generation (RAG). Nothing leaves your machine.
+A Python library for asking questions about your PDF files. It uses a local LLM through [Ollama](https://ollama.com) and retrieval-augmented generation (RAG). With a local Ollama server (the default), nothing leaves your machine. If you point it at a server elsewhere, your document text and questions are sent there.
 
 The design is in [docs/SPEC.md](docs/SPEC.md).
 

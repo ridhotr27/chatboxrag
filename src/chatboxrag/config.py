@@ -1,18 +1,11 @@
 """Configuration dataclass and settings."""
 
 from dataclasses import dataclass
+from typing import get_args
 
 from chatboxrag.errors import ConfigError
-
-DEFAULT_PROMPT = """Answer the question using ONLY the context below.
-If the answer is not in the context, say: "I don't know based on the document."
-Keep the answer short.
-
-Context:
-{context}
-
-Question: {question}
-Answer:"""
+from chatboxrag.prompts import check_template
+from chatboxrag.types import SizeClass
 
 # Hard-coded fallbacks (SPEC §6).
 CHUNK_SIZE = 1400
@@ -21,6 +14,7 @@ TOP_K = 3
 TEMPERATURE = 0.0
 NUM_CTX = 4096
 MAX_TOKENS = 256
+KEEP_ALIVE = 1800  # seconds
 
 
 @dataclass(frozen=True)
@@ -36,7 +30,10 @@ class RAGConfig:
         num_ctx: Context window sent to Ollama.
         max_tokens: Maximum answer length.
         seed: Seed for repeatable output.
-        prompt_template: Prompt with the ``{context}`` and ``{question}`` fields.
+        prompt_template: Optional custom template with exactly the ``{context}`` and
+            ``{question}`` fields; ``None`` uses the built-in prompt.
+        keep_alive: Seconds a model stays loaded after a request; -1 keeps it loaded.
+        llm_size_class: Overrides the detected size class of the language model.
     """
 
     chunk_size: int | None = None
@@ -48,6 +45,8 @@ class RAGConfig:
     max_tokens: int | None = None
     seed: int | None = None
     prompt_template: str | None = None
+    keep_alive: int | None = None
+    llm_size_class: SizeClass | None = None
 
     def __post_init__(self) -> None:
         """Reject values that can never work.
@@ -63,6 +62,19 @@ class RAGConfig:
             raise ConfigError(f"temperature must not be negative, got {self.temperature}.")
         if self.min_score is not None and not -1 <= self.min_score <= 1:
             raise ConfigError(f"min_score must be between -1 and 1, got {self.min_score}.")
+        if self.keep_alive is not None and (
+            not isinstance(self.keep_alive, int) or self.keep_alive < -1
+        ):
+            raise ConfigError(
+                f"keep_alive must be whole seconds, 0 or more, or -1; got {self.keep_alive!r}."
+            )
+        if self.llm_size_class is not None and self.llm_size_class not in get_args(SizeClass):
+            raise ConfigError(
+                f"llm_size_class must be one of {', '.join(get_args(SizeClass))}; "
+                f"got {self.llm_size_class!r}."
+            )
+        if self.prompt_template is not None:
+            check_template(self.prompt_template)
         size = CHUNK_SIZE if self.chunk_size is None else self.chunk_size
         if self.chunk_overlap is not None and not 0 <= self.chunk_overlap < size:
             raise ConfigError(
@@ -83,7 +95,9 @@ class Settings:
     num_ctx: int
     max_tokens: int
     seed: int | None
-    prompt_template: str
+    prompt_template: str | None
+    keep_alive: int
+    llm_size_class: SizeClass | None
 
 
 def resolve(config: RAGConfig) -> Settings:
@@ -102,7 +116,7 @@ def resolve(config: RAGConfig) -> Settings:
         num_ctx=NUM_CTX if config.num_ctx is None else config.num_ctx,
         max_tokens=MAX_TOKENS if config.max_tokens is None else config.max_tokens,
         seed=config.seed,
-        prompt_template=(
-            DEFAULT_PROMPT if config.prompt_template is None else config.prompt_template
-        ),
+        keep_alive=KEEP_ALIVE if config.keep_alive is None else config.keep_alive,
+        llm_size_class=config.llm_size_class,
+        prompt_template=config.prompt_template,
     )

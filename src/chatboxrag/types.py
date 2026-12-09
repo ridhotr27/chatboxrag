@@ -4,6 +4,8 @@ from collections.abc import Generator, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+SizeClass = Literal["tiny", "small", "medium", "large"]
+
 
 @dataclass(frozen=True)
 class Source:
@@ -84,3 +86,72 @@ class AnswerStream:
         """Stop the answer early and release the underlying run."""
         self._used = True
         self._pieces.close()
+
+
+@dataclass(frozen=True)
+class ModelInfo:
+    """A model installed in Ollama.
+
+    Attributes:
+        name: Name as Ollama lists it, including the tag.
+        size_bytes: Size on disk.
+        family: Model architecture family, if reported.
+        parameter_size: Parameter count as reported, such as ``"494.03M"``.
+        size_class: Rough class from unverified thresholds.
+    """
+
+    name: str
+    size_bytes: int
+    family: str | None
+    parameter_size: str | None
+    size_class: SizeClass
+
+
+@dataclass(frozen=True)
+class ModelStatus:
+    """State of one configured model.
+
+    Attributes:
+        name: Model name; empty for a ready-made model object.
+        installed: ``None`` when it could not be (or was not) checked.
+        parameter_size: Parameter count reported by Ollama.
+        size_class: For the language model only.
+        message: Explanation, including what to do about a problem.
+    """
+
+    name: str
+    installed: bool | None
+    parameter_size: str | None
+    size_class: SizeClass | None
+    message: str
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """Result of ``ChatboxRAG.check()``.
+
+    Attributes:
+        server_url: Address that was used.
+        server_reachable: ``None`` when no named model needed the server.
+        llm: State of the language model.
+        embeddings: State of the embedding model.
+        ok: Nothing is known to be wrong.
+    """
+
+    server_url: str
+    server_reachable: bool | None
+    llm: ModelStatus
+    embeddings: ModelStatus
+    ok: bool
+
+    def __str__(self) -> str:
+        """Readable summary."""
+        reachable = {True: "reachable", False: "NOT reachable", None: "not used"}
+        lines = [f"Ollama at {self.server_url}: {reachable[self.server_reachable]}"]
+        for label, status in (("LLM", self.llm), ("Embeddings", self.embeddings)):
+            detail = status.message
+            if status.installed:
+                extras = [status.parameter_size, status.size_class]
+                detail = ", ".join(["installed", *(e for e in extras if e)])
+            lines.append(f"{label} {status.name}: {detail}")
+        return "\n".join(lines)
