@@ -258,6 +258,20 @@ Saved folders and `.rag` files can carry prompt rules and settings, which change
 | `EmbeddingMismatchError` | Use the same embedding model, or `import_file(..., reembed=True)` |
 | `pip install` fails while building | Upgrade pip and keep `--prefer-binary` |
 
+## Built with
+
+| Tool | Used for |
+|---|---|
+| [Ollama](https://ollama.com) | Runs the language and embedding models on your computer |
+| [LangChain](https://python.langchain.com) (`langchain-core`, `langchain-ollama`, `langchain-text-splitters`) | Model interfaces and text splitting |
+| [LangGraph](https://langchain-ai.github.io/langgraph/) | The question flow: retrieve, then answer or say nothing was found |
+| [Chroma](https://www.trychroma.com) | The search index (vector database) |
+| [pypdf](https://pypdf.readthedocs.io) | Reads text from PDF files |
+| [NumPy](https://numpy.org) | Handles the vectors in saved indexes |
+| [HTTPX](https://www.python-httpx.org) | Connection to the Ollama server |
+
+`pip` installs the Python packages for you. Ollama and the models are installed separately (see [Before you install](#before-you-install)).
+
 ## Development
 
 ```bash
