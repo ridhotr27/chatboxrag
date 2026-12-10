@@ -3,7 +3,7 @@
 Ask questions about your PDF files with a language model on your own computer. Ready to use in a few lines, easy to configure, and with the default setup nothing leaves your machine.
 
 - **Ready to use:** add a PDF, ask a question, get an answer and the pages it came from.
-- **Easy to configure:** change any setting in one line, or let `recommend()` suggest them.
+- **Easy to configure:** change any setting in one line, and see all of them with `show_config()`.
 - **Local and private:** models run through [Ollama](https://ollama.com). No cloud, no API keys.
 - **Save and share:** keep your index, or send it to someone as one `.rag` file.
 
@@ -62,34 +62,93 @@ For Jupyter, also run `pip install ipykernel` and select `.venv` as the kernel.
 
 ## Quick start
 
+The outputs below are real, from a small sample PDF with the default models. Yours will differ with your document.
+
+### Check the setup
+
 ```python
 from chatboxrag import ChatboxRAG
 
 rag = ChatboxRAG()
-print(rag.check().ok)                  # True when Ollama and both models are ready
+status = rag.check()
+print(status.ok)
+print(status)
+```
 
-rag.add("report.pdf", progress=True)   # one file, a list of files, or a folder
-print(rag.documents)                   # ["report.pdf"]
+```text
+True
+Ollama at http://127.0.0.1:11434: reachable
+LLM qwen2:0.5b: installed, 494.03M, tiny
+Embeddings nomic-embed-text: installed, 137M
+```
 
-answer = rag.ask("When is the workshop closed?")
+### Add a PDF
+
+```python
+print(rag.add("report.pdf", progress=True))   # one file, a list of files, or a folder
+print(rag.documents)                          # a property, so no brackets
+print(rag.document_info())
+```
+
+`documents` is a property; `document_info()` is a method.
+
+```text
+report.pdf: skipped 1 page(s) without text
+embedding 0/3 chunks (0%)
+embedding 3/3 chunks (100%)
+[AddResult(file='report.pdf', status='added', n_chunks=3, indexed_as='report.pdf')]
+['report.pdf']
+[DocumentSummary(file='report.pdf', n_pages=3, n_chunks=3, n_parents=0)]
+```
+
+### Ask a question
+
+```python
+answer = rag.ask("How many books may each member borrow?")
 print(answer.text)
-for source in answer.sources:          # where the answer came from
+for source in answer.sources:          # where the answer came from, best first
     print(source.file, source.page, round(source.score, 3))
 ```
 
-Note that `documents` is a property, so write it without brackets.
+```text
+Each member may borrow up to five books at a time.
+report.pdf 2 0.807
+report.pdf 1 0.655
+report.pdf 4 0.651
+```
 
-More things you can do:
+### Stream the answer
 
 ```python
-for piece in rag.stream("Summarize the main finding."):   # text arrives piece by piece
+for piece in rag.stream("How long are books lent to members?"):   # text arrives piece by piece
     print(piece, end="")
+```
 
-hits = rag.search("workshop", k=3)     # search only, no language model
+```text
+Three weeks.
+```
+
+### Search without the language model
+
+```python
+hits = rag.search("late returns", k=3)
 print(hits[0].text)
+```
 
-rag.ask("What is on page 2?", files="report.pdf")   # ask about one document
-rag.remove("report.pdf")
+```text
+Each member may borrow up to five books at a time.
+Late returns cost two acorns per day.
+```
+
+### One document only, or remove it
+
+```python
+rag.ask("When does the library open?", files="report.pdf")
+print(rag.remove("report.pdf"))        # True if it was in the index
+```
+
+```text
+True
 ```
 
 ## Easy settings
@@ -99,13 +158,71 @@ The defaults work without any setup. To change something, set it when you start 
 ```python
 from chatboxrag import ChatboxRAG, RAGConfig
 
-rag = ChatboxRAG(config=RAGConfig(chunk_size=500, chunk_overlap=50, top_k=5))
-rag.configure(top_k=3)             # change later; invalid values change nothing
-rag.show_config()                  # see all settings, changed ones marked with *
+rag = ChatboxRAG(config=RAGConfig(chunk_size=800, top_k=4))
+rag.add("report.pdf")
+rag.show_config()
+```
 
-rec = rag.recommend()              # rule-based advice for your models and text
-print(rec.explain())
-rag.configure(**rec.settings)      # apply it
+`show_config()` prints every setting and the state of your index:
+
+```text
+ChatboxRAG settings  (* = differs from the default for this method)
+
+Chunking
+  chunking           recursive
+  chunk_size         800
+  chunk_overlap      80
+  join_pages         False
+  min_chunk_chars    200  (not used by this method)
+  group_size         2  (not used by this method)
+  overlap_paragraphs 0  (not used by this method)
+  overlap_sentences  1  (not used by this method)
+  child_size         300  (not used by this method)
+  child_overlap      30  (not used by this method)
+  parent_chunking    'recursive'  (not used by this method)
+
+Retrieval
+  top_k              4
+  min_score          off
+
+Models
+  llm                ollama:qwen2:0.5b
+  embeddings         ollama:nomic-embed-text
+  llm_size_class     'tiny'  (estimated from the name unless set)
+  temperature        0.0
+  num_ctx            4096
+  max_tokens         256
+  seed               None
+  keep_alive         1800
+  base_url           http://127.0.0.1:11434
+
+Prompt
+  rules: 0, template: built-in
+
+Index
+  documents: 1, chunks: 3, parents: 0, pages kept: 3
+  built with: chunking='recursive' chunk_size=800 chunk_overlap=80 join_pages=False embeddings=ollama:nomic-embed-text
+  status: up to date
+```
+
+`get_config()` returns the same values as a dictionary:
+
+```python
+print(rag.get_config()["top_k"])
+```
+
+```text
+4
+```
+
+Change a setting at any time. Invalid values change nothing:
+
+```python
+print(rag.configure(top_k=3))
+```
+
+```text
+ConfigChange(changed={'top_k': (4, 3)}, needs_reindex=False)
 ```
 
 | Setting | Default | What it does |
@@ -117,7 +234,30 @@ rag.configure(**rec.settings)      # apply it
 | `num_ctx` | 4096 | Context window of the model |
 | `chunking` | `recursive` | Also `paragraph`, `paragraph_group`, `parent_child` |
 
-If you change a chunking setting or the embedding model after adding documents, call `rag.reindex()` to rebuild the index. ChatboxRAG warns you when this is needed.
+### Rebuild the index
+
+If you change a chunking setting or the embedding model after adding documents, the index is out of date. `show_config()` then ends with:
+
+```text
+  status: STALE. Built with chunk_size=800 chunk_overlap=80; now set to chunk_size=500 chunk_overlap=50. Run reindex().
+```
+
+```python
+rag.configure(chunk_size=500)
+print(rag.needs_reindex)
+print(rag.reindex(progress=True))
+```
+
+```text
+True
+embedding 0/3 chunks (0%)
+embedding 3/3 chunks (100%)
+[DocumentSummary(file='report.pdf', n_pages=3, n_chunks=3, n_parents=0)]
+```
+
+### `recommend()` is a work in progress
+
+`rag.recommend()` is meant to suggest settings for your models and documents. It is still being worked on and its advice has not been verified, so do not rely on it yet.
 
 ## Choose a model
 
@@ -184,12 +324,43 @@ Tell the model how to answer, in plain sentences:
 ```python
 rag.add_prompt("Answer in one short sentence.")
 rag.add_preset("strict")
-print(rag.list_prompts())              # numbered from 1
-rag.remove_prompt(1)
-print(rag.preview_prompt("What is the deadline?"))   # the exact prompt, without calling the model
+print(rag.list_prompts())
+```
 
+```text
+{1: 'Answer in one short sentence.', 2: 'Answer only from the context; do not use outside knowledge.', 3: "If the context does not contain the answer, reply exactly: I don't know based on the document."}
+```
+
+```python
+rag.remove_prompt(1)                   # by number
+print(rag.preview_prompt("What is the deadline?"))   # the exact prompt, without calling the model
+```
+
+```text
+Use only the context below. If the answer is not there, say you don't know.
+
+Also follow these rules:
+1. Answer only from the context; do not use outside knowledge.
+2. If the context does not contain the answer, reply exactly: I don't know based on the document.
+
+<context>
+The Acorn Library is a fictional place used for testing.
+It opens at nine in the morning and lends books to members for three weeks.
+
+Each member may borrow up to five books at a time.
+Late returns cost two acorns per day.
+
+The reading room has twelve chairs and one very old globe.
+Quiet is requested after noon.
+</context>
+
+Question: What is the deadline?
+Answer:
+```
+
+```python
 rag.ask("What is the deadline?", prompts="Answer in French.")   # this call only
-rag.clear_prompts()
+rag.clear_prompts()                    # remove all stored rules
 ```
 
 ### Presets
@@ -220,15 +391,31 @@ rag = ChatboxRAG.load("my-index")                  # no need to index again
 
 rag.export("papers.rag", files="report.pdf")       # one file, to share
 other = ChatboxRAG()
-other.import_file("papers.rag")
+print(other.import_file("papers.rag"))
 ```
 
-`inspect_index("papers.rag")` shows what is inside without loading it:
+```text
+[AddResult(file='report.pdf', status='added', n_chunks=3, indexed_as='report.pdf')]
+```
+
+`save()` and `export()` print nothing. `inspect_index()` shows what is inside a file without loading it:
 
 ```python
 from chatboxrag import inspect_index
 
 print(inspect_index("papers.rag"))
+```
+
+```text
+.rag export: papers.rag
+  format 1, written by chatboxrag 0.1.0rc1 on 2026-12-10T15:51:08+00:00
+  size on disk: 10,191 bytes
+  embedding model: ollama:nomic-embed-text (768 numbers per vector)
+  built with chunking=recursive chunk_size=500 chunk_overlap=50 join_pages=False
+  1 document(s), 3 pages, 3 chunks
+    - report.pdf  d9ec519ae6ad  3/4 pages, 3 chunks
+  prompt rules: not included
+  settings: not included
 ```
 
 Saved folders and `.rag` files can carry prompt rules and settings, which change how the model answers. Only load or import files you trust.
