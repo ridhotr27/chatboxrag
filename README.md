@@ -202,6 +202,38 @@ rag.clear_prompts()
 
 More than five rules only produce a warning (small models follow five or fewer more reliably). A full custom template (advanced) goes through `set_prompt_template()` and must contain exactly `{context}` and `{question}`; `reset_prompt_template()` goes back to the built-in one. The built-in prompt already tells the model to say it does not know if the context lacks the answer. In the small test, a small model did not follow such rules reliably (see [Models](#models)).
 
+### Presets
+
+A preset is a ready-made set of rules. There are five:
+
+| Preset | Rules it adds |
+|---|---|
+| `strict` | 1. `Answer only from the context; do not use outside knowledge.`<br>2. `If the context does not contain the answer, reply exactly: I don't know based on the document.` |
+| `concise` | `Keep the answer short: one to three sentences.` |
+| `same_language` | `Answer in the same language as the question.` |
+| `quote_first` | `First quote the sentence from the context that supports the answer, then give the answer.` |
+| `extract` | `Reply only with the requested value (a name, number or date), with no extra words.` |
+
+Add a preset with `add_preset(name)`. Its rules are stored like your own and apply from the next question on. You can combine presets and your own rules; a preset rule that is already stored is not added twice, and an unknown name raises `ConfigError`.
+
+```python
+rag.add_preset("strict")
+rag.add_preset("concise")
+print(rag.list_prompts())              # three rules, numbered from 1
+rag.remove_prompt(3)                   # removes the "concise" rule
+rag.clear_prompts()                    # removes all stored rules
+```
+
+To use a preset for one call only, without storing it, pass its rules from `PROMPT_PRESETS`:
+
+```python
+from chatboxrag import PROMPT_PRESETS
+
+answer = rag.ask("When is the deadline?", prompts=PROMPT_PRESETS["extract"])
+```
+
+`stream()` and `preview_prompt()` accept `prompts=` in the same way. Some presets pull against each other (`extract` asks for no extra words, `quote_first` asks for a quote), so do not combine those two. A rule is a request to the model, not a guarantee.
+
 ## Saving and sharing an index
 
 Two ways to keep an index, for two purposes:
