@@ -246,8 +246,6 @@ Saved folders and `.rag` files can carry prompt rules and settings, which change
 - **No chat history.** Each question is answered on its own.
 - **Answer quality depends on the model.** The default one is only for trying it out.
 
-The full list is in [docs/BACKLOG.md](https://github.com/ridhotr27/chatboxrag/blob/main/docs/BACKLOG.md).
-
 ## Troubleshooting
 
 | Problem | What to do |
@@ -265,14 +263,12 @@ The full list is in [docs/BACKLOG.md](https://github.com/ridhotr27/chatboxrag/bl
 ```bash
 python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install --prefer-binary -e ".[dev]"
-pytest                          # unit tests (fake models only)
-pytest -m ollama                # integration tests, need a running Ollama
 ruff check . && ruff format --check .
 mypy src
 python -m build
 ```
 
-More: [design](https://github.com/ridhotr27/chatboxrag/blob/main/docs/SPEC.md), [changelog](https://github.com/ridhotr27/chatboxrag/blob/main/CHANGELOG.md), [releasing](https://github.com/ridhotr27/chatboxrag/blob/main/RELEASING.md).
+More: [changelog](https://github.com/ridhotr27/chatboxrag/blob/main/CHANGELOG.md), [releasing](https://github.com/ridhotr27/chatboxrag/blob/main/RELEASING.md).
 
 ## License
 

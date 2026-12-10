@@ -30,8 +30,6 @@ jobs:
         run: ruff format --check .
       - name: Types
         run: mypy src
-      - name: Tests (fake models only; the ollama marker is excluded by pyproject.toml)
-        run: pytest
 
   package:
     runs-on: ubuntu-latest

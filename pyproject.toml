@@ -58,9 +58,8 @@ path = "src/chatboxrag/__init__.py"
 packages = ["src/chatboxrag"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/chatboxrag", "tests", "docs", "README.md", "LICENSE", "CHANGELOG.md"]
+include = ["src/chatboxrag", "README.md", "LICENSE", "CHANGELOG.md"]
 exclude = [
-    "tests/data/private",
     "evals",
     ".claude",
     "**/__pycache__",

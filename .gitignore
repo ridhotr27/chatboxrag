@@ -45,3 +45,7 @@ evals/private/
 evals/results/raw/
 evals/.venv-eval/
 evals/questions.json
+
+# Kept on this machine only, not published
+docs/
+tests/
