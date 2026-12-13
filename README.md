@@ -275,7 +275,7 @@ These are the five settings with the most correct answers, with the default sear
 | Default: `nomic-embed-text`, recursive 800, 4 | 34% | 24% | 7 of 9 | 1.4 s | 0.11 s |
 
 \* Run with `num_ctx=8192`; the others used the default 4096.
-\*\* ChatboxRAG does not send this instruction itself yet; the test used a custom embeddings object.
+\*\* The test added the instruction with a custom embeddings object. ChatboxRAG now sends it itself for `qwen3-embedding`; number 1 was measured without it.
 
 - **Search correct:** a retrieved chunk holds the text that proves the answer (58 questions).
 - **Answer correct:** the answer has all the key facts and nothing that contradicts them (the same 58 questions).
@@ -325,16 +325,9 @@ rag = ChatboxRAG(llm="ollama:qwen2.5:3b")
 
 `qwen2:0.5b`, `qwen2.5:7b` and `qwen3.5:9b` have been tested with ChatboxRAG; the others are suggestions. Larger models need more memory.
 
-**Thinking models give empty answers.** With `llm="ollama:qwen3.5:9b"`, every answer was empty, because the model used all of `max_tokens` on thinking. Until this is fixed, turn thinking off by passing a LangChain model object:
+**Thinking models:** ChatboxRAG turns thinking off for models given by name, such as `llm="ollama:qwen3.5:9b"`. With thinking on, the model used all of `max_tokens` on thinking and every answer was empty. If you pass your own `ChatOllama` object, set `reasoning=False` yourself. An empty answer gives a warning.
 
-```python
-from langchain_ollama import ChatOllama
-
-llm = ChatOllama(model="qwen3.5:9b", reasoning=False, temperature=0.0, num_ctx=4096, num_predict=256)
-rag = ChatboxRAG(llm=llm)
-```
-
-With thinking off, `qwen3.5:9b` answered about as well as `qwen2.5:7b` and was slower (6.1 s against 4.0 s per answer, with `top_k=8`).
+`qwen3.5:9b` answered about as well as `qwen2.5:7b` and was slower (6.1 s against 4.0 s per answer, with `top_k=8`).
 
 ### Embedding models
 
@@ -346,7 +339,7 @@ These search your documents. ChatboxRAG knows these:
 | `bge-m3` | Tested; **recommended for better answers** (1.2 GB, longer input) |
 | `mxbai-embed-large` | Input limit of 512 tokens |
 | `all-minilm` | Very small; input limit of 256 tokens |
-| `qwen3-embedding` | Tested (`4b`, 2.5 GB); about 10x slower to index than `nomic-embed-text`, and ChatboxRAG does not yet send its query instruction, so search is weaker than it could be |
+| `qwen3-embedding` | Tested (`4b`, 2.5 GB); about 10x slower to index than `nomic-embed-text` |
 
 For a model with a small input limit, you may need a smaller `chunk_size`.
 
@@ -489,7 +482,7 @@ Saved folders and `.rag` files can carry prompt rules and settings, which change
 | `ModelNotInstalledError` | Run `ollama pull <model>` |
 | A warning to run `reindex()` | Call `rag.reindex()` |
 | `EmptyPDFError` | The PDF is a scan; run it through an OCR tool first |
-| `EncryptedPDFError` | Remove the PDF password first |
+| `EncryptedPDFError` | The PDF needs a password to open. Save a copy without the password first |
 | `EmbeddingMismatchError` | Use the same embedding model, or `import_file(..., reembed=True)` |
 | `pip install` fails while building | Upgrade pip and keep `--prefer-binary` |
 

@@ -48,7 +48,7 @@ class EmptyPDFError(ChatboxRAGError):
 
 
 class EncryptedPDFError(EmptyPDFError):
-    """The PDF is encrypted, so its text is not read."""
+    """The PDF needs a password to open, so its text is not read."""
 
 
 class ModelError(ChatboxRAGError):

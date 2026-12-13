@@ -5,6 +5,7 @@ nothing about Ollama. Run the graph only through ``answer_question`` or
 ``stream_answer``, which keep LangSmith tracing off.
 """
 
+import warnings
 from collections.abc import Generator, Sequence
 from typing import Any, Literal, TypedDict, cast
 
@@ -33,6 +34,18 @@ class _State(TypedDict):
 
 
 QueryGraph = CompiledStateGraph[_State, None, _State, _State]
+
+
+EMPTY_ANSWER_WARNING = (
+    "the model returned an empty answer. A thinking model may have used all of max_tokens "
+    "on thinking: raise max_tokens, or turn thinking off (for a ChatOllama object: "
+    "reasoning=False)."
+)
+
+
+def warn_empty_answer() -> None:
+    """Warn that the model wrote no answer text."""
+    warnings.warn(EMPTY_ANSWER_WARNING, UserWarning, stacklevel=2)
 
 
 def candidate_count(k: int) -> int:
@@ -136,7 +149,10 @@ def build_graph(
         sources = state["sources"]
         prompt = build_prompt(state["question"], sources, state["rules"], state["template"])
         reply = llm.invoke(prompt)
-        return {"answer": Answer(text=str(reply.text).strip(), sources=sources)}
+        text = str(reply.text).strip()
+        if not text:
+            warn_empty_answer()
+        return {"answer": Answer(text=text, sources=sources)}
 
     def no_answer(state: _State) -> dict[str, Answer]:
         return {"answer": Answer(text=NO_ANSWER_TEXT, sources=[])}

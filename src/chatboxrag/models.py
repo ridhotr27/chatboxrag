@@ -57,13 +57,20 @@ class EmbeddingModelDef:
     max_tokens: int | None = None
 
 
+# qwen3-embedding wants an instruction in front of queries only (its model card);
+# this wording was measured on the pdfQA test (docs/test-notes-2026-12.md).
+QWEN3_QUERY_INSTRUCTION = (
+    "Instruct: Given a question about a document, retrieve passages that answer the question\n"
+    "Query: "
+)
+
 # Only the nomic-embed-text context length has been verified against Ollama.
 _EMBEDDING_MODELS = {
     "nomic-embed-text": EmbeddingModelDef("search_document: ", "search_query: ", 2048),
     "bge-m3": EmbeddingModelDef(max_tokens=8192),
     "mxbai-embed-large": EmbeddingModelDef(max_tokens=512),
     "all-minilm": EmbeddingModelDef(max_tokens=256),
-    "qwen3-embedding": EmbeddingModelDef(max_tokens=32768),
+    "qwen3-embedding": EmbeddingModelDef(query_prefix=QWEN3_QUERY_INSTRUCTION, max_tokens=32768),
 }
 
 
@@ -369,11 +376,16 @@ def build_chat_model(
     seed: int | None,
     keep_alive: int,
 ) -> BaseChatModel:
-    """Create a chat model for a parsed model name, without contacting Ollama."""
+    """Create a chat model for a parsed model name, without contacting Ollama.
+
+    Thinking is turned off: a thinking model would otherwise spend ``max_tokens``
+    on thinking and return an empty answer. Models without thinking ignore it.
+    """
     return _LocalChatOllama(
         model=model,
         base_url=url,
         client_kwargs={"trust_env": not is_local(url)},
+        reasoning=False,
         temperature=temperature,
         num_ctx=num_ctx,
         num_predict=max_tokens,

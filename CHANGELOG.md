@@ -25,6 +25,16 @@ First release. Alpha: the API may change in 0.1.x.
   compression-ratio limits, atomic writes. `base_url` is never stored.
 - Typed package (`py.typed`), Python 3.11 and newer.
 
+### Fixed after 0.1.0rc1
+
+- PDFs with only an owner password (they restrict printing or editing and open without a
+  password in a viewer) are now read instead of raising `EncryptedPDFError`. New dependency:
+  `cryptography`, which `pypdf` needs for AES.
+- Thinking is turned off for chat models given by name, so thinking models such as `qwen3.5:9b`
+  no longer return empty answers. An empty answer now gives a warning.
+- `qwen3-embedding` gets the query instruction its model card asks for. Existing indexes need no
+  `reindex()`: only questions change.
+
 ### Known limitations
 
 See the list in the [README](README.md#known-limitations). The main ones: the default model

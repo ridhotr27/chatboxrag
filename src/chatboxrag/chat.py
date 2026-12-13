@@ -263,7 +263,7 @@ class ChatboxRAG:
         Raises:
             PDFNotFoundError: A path does not exist.
             InvalidPDFError: A file is not a readable PDF.
-            EmptyPDFError: A PDF has no usable text or is encrypted.
+            EmptyPDFError: A PDF has no usable text or needs a password to open.
             ConfigError: Two different files in this call have the same name, or the
                 index is out of date (run ``reindex()``).
             ModelNotInstalledError: The embedding model is not installed.

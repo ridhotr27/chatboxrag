@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from pypdf import PdfReader
+from pypdf import PasswordType, PdfReader
 from pypdf.errors import DependencyError
 
 from chatboxrag.errors import (
@@ -88,7 +88,7 @@ def load_pdf(path: str | Path) -> LoadedPDF:
     Raises:
         PDFNotFoundError: The path does not exist or is not a file.
         InvalidPDFError: The file is not a PDF or is damaged.
-        EncryptedPDFError: The PDF is encrypted.
+        EncryptedPDFError: The PDF needs a password to open.
         EmptyPDFError: The PDF is empty or (mostly) has no extractable text.
     """
     path = Path(path)
@@ -124,17 +124,22 @@ def _extract_pages(data: bytes, name: str) -> list[str]:
     if b"%PDF-" not in data[:1024]:
         raise InvalidPDFError(f"{name}: not a PDF file.")
 
-    encrypted = f"{name}: the PDF is encrypted. Save an unprotected copy and try again."
+    encrypted = f"{name}: the PDF needs a password to open. Save an unprotected copy and try again."
     try:
         reader = PdfReader(io.BytesIO(data))
-        if reader.is_encrypted:
+        # Many PDFs only restrict printing or editing (owner password) and open with an
+        # empty password, as in any PDF viewer. Only a real open password is refused.
+        if reader.is_encrypted and reader.decrypt("") == PasswordType.NOT_DECRYPTED:
             raise EncryptedPDFError(encrypted)
         return [page.extract_text() for page in reader.pages]
     except EncryptedPDFError:
         raise
     except DependencyError as exc:
-        # pypdf needs an extra package just to open AES-encrypted files.
-        raise EncryptedPDFError(encrypted) from exc
+        # pypdf needs ``cryptography`` (a dependency of this package) for AES encryption.
+        raise EncryptedPDFError(
+            f"{name}: the PDF is encrypted and reading it needs the 'cryptography' package, "
+            "which is missing. Reinstall chatboxrag."
+        ) from exc
     except Exception as exc:  # damaged files can raise almost any error type
         raise InvalidPDFError(f"{name}: could not read the PDF; it may be damaged.") from exc
 
