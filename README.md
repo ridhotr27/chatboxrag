@@ -295,6 +295,77 @@ Compared with the default, answers take longer, indexing is about 2.6x slower, a
 
 Each question was searched within its own paper, as with `rag.ask(question, files="report.pdf")`. Searching all 59 papers at once found the right text much less often. This is one small test on one kind of document, so check the settings with your own questions.
 
+## Test with your own questions
+
+The best settings depend on your documents. Write some questions with their correct answers, and ChatboxRAG tells you how often search finds the answer and, if you ask it to, how often the model answers correctly.
+
+### Write the questions
+
+Use a CSV file (you can write it in Excel) or a JSON file with these columns:
+
+| Column | Required | Meaning |
+|---|---|---|
+| `question` | yes | The question |
+| `answer` | yes | The correct answer. Leave it empty (`null` in JSON) when the documents do not contain the answer: then "I don't know" is the right reply |
+| `file` | no | Only search this file |
+| `page` | no | The page the answer is on |
+
+```csv
+question,answer,file,page
+How big is the dataset?,"903,019 references",,
+Which metric is used?,F1 score,paper.pdf,6
+Who is the CEO of Nvidia?,,,
+```
+
+A Python list of dicts with the same names works too. About 20 to 30 questions give a useful first picture.
+
+### Check search, then the answers
+
+```python
+from chatboxrag import ChatboxRAG, RAGConfig
+
+rag = ChatboxRAG(llm="ollama:qwen2.5:7b")
+rag.add("paper.pdf")
+
+report = rag.evaluate("questions.csv")                # search only: fast, no answering model
+report = rag.evaluate("questions.csv", answers=True)  # also asks each question (slower)
+print(report)
+```
+
+You get three yes/no results, each with its count, plus the times:
+
+| Result | Counted on | Yes when |
+|---|---|---|
+| Search correct | questions with an answer | a chunk that search returned holds the correct answer |
+| Answer correct | questions with an answer | the reply has every key fact of the correct answer and nothing that contradicts it. Extra details are fine; a missing list item or "I don't know" is not correct |
+| "I don't know" correct | questions without an answer | the reply says it does not know instead of making something up |
+
+With `answers=True` the report also says why answers failed: search did not find the answer (try other settings), search found it but the answer was wrong (try a stronger model), or the model said "I don't know" when it should have answered. It lists each failed question with what search returned and what the model replied.
+
+### Compare settings
+
+```python
+config1 = RAGConfig()                                       # your current settings
+config2 = RAGConfig(top_k=8)
+config3 = RAGConfig(embeddings="ollama:bge-m3", top_k=8)
+
+result = rag.compare("questions.csv", configs=[config1, config2, config3], progress=True)
+print(result)
+rag.reindex(**result.best)   # apply the winner yourself
+```
+
+`compare()` builds a separate index for each config from the stored page text and never changes your own index. Configs that differ only in `top_k`, `min_score` or `llm` share one index. Building an index with another embedding model takes as long as adding the documents again, so `progress=True` shows the plan and the time left. `answers=True` works here too.
+
+### Limits of the evaluation
+
+- **The answer check is approximate.** Easy cases are decided by simple rules: a reply that says it does not know, a yes/no answer, or a short answer (up to 4 words) found word for word in the reply. A second model, the judge, decides the rest. On 406 answers that we scored by hand (59 research papers, `qwen2.5:7b` as judge), the whole check agreed with us on 81% of them (330). The simple rules decided 158 of them and agreed on 143 (90%), but the judge agreed on only 75% of the 248 it decided. The judge is mostly too strict: it marks good answers wrong for adding details or using other words. Read the judge's reason for each failed answer in the report before you trust the number.
+- **Choose the judge.** By default the chat model judges. A very small model such as the default `qwen2:0.5b` is refused; pass `judge_llm="ollama:qwen2.5:7b"` or another model of about 7B or more. A different model than the one that answers is fairer.
+- **"Search correct" looks for the answer's words.** If the document says the same thing in other words ("about 900k" for "903,019"), search counts as not correct even when it found the right text. A yes/no answer never appears in the text, so give such questions a `page`, or expect search correct to be low for them. With `page`, a chunk from that page must also be among the results.
+- **"I don't know" is found by phrases** such as "not mentioned" or "does not contain" in the first sentence of the reply. In the same test it counted 50 refusals on the 63 questions without an answer, where we counted 49 by hand. It can also be too strict: a correct answer that starts with "it is not explicitly stated, but ..." counts as "I don't know" (12 of the 406 answers).
+- **Few questions give rough numbers.** With 20 questions each one is 5% of the score, so a gap of 1 or 2 questions between two settings may be chance. The report says so.
+- **Times include loading models.** The first index built with an embedding model also loads it, so it looks slower.
+- **A long `compare()` cannot be resumed yet.** If you stop it, start it again.
+
 ## Choose a model
 
 You can use any chat model that runs in your local Ollama, written as `ollama:<name>`. Cloud models (`-cloud` tags) are refused.
@@ -473,6 +544,7 @@ Saved folders and `.rag` files can carry prompt rules and settings, which change
 - **No OCR.** Scanned PDFs without a text layer cannot be read, and pages without text are skipped.
 - **No chat history.** Each question is answered on its own.
 - **Answer quality depends on the model.** The default one is only for trying it out.
+- **`evaluate()` and `compare()` give rough numbers.** The answer check is approximate and search correct looks for the answer's words; see [Limits of the evaluation](#limits-of-the-evaluation).
 
 ## Troubleshooting
 

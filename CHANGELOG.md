@@ -25,6 +25,17 @@ First release. Alpha: the API may change in 0.1.x.
   compression-ratio limits, atomic writes. `base_url` is never stored.
 - Typed package (`py.typed`), Python 3.11 and newer.
 
+### Added after 0.1.0rc1
+
+- `evaluate(questions)`: test your own questions with correct answers (a list, or a CSV or JSON
+  file). Reports "search correct", index and search times, and what search missed. With
+  `answers=True` it also asks each question and reports "answer correct" and "I don't know"
+  correct, why answers failed, and answer and judge times. The answer check is approximate: see
+  the README for its measured limits.
+- `compare(questions, configs=[...])`: test several `RAGConfig` objects on the same questions and
+  pick the best, without changing your index.
+- `RAGConfig(llm=..., embeddings=...)`: a config can now choose the models (names only).
+
 ### Fixed after 0.1.0rc1
 
 - PDFs with only an owner password (they restrict printing or editing and open without a

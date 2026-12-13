@@ -51,6 +51,7 @@ from chatboxrag.evaluate import (
     check_questions,
     config_label,
     read_questions,
+    run_answers,
     run_searches,
     set_values,
     unique_labels,
@@ -122,6 +123,8 @@ _KEEP: Any = object()
 _MODEL_SETTINGS = ("temperature", "num_ctx", "max_tokens", "seed", "keep_alive")
 # Settings after which the embedding-context check should run again.
 _SIZE_SETTINGS = ("chunking", "chunk_size", "child_size", "parent_chunking")
+# Answer length for the judge: YES or NO and one short sentence.
+JUDGE_MAX_TOKENS = 80
 # Text sample used to guess the language, in characters.
 _LANGUAGE_SAMPLE = 20_000
 
@@ -513,48 +516,76 @@ class ChatboxRAG:
             files=self._file_filter(files),
         )
 
-    def evaluate(self, questions: str | Path | Sequence[Mapping[str, Any]]) -> EvalReport:
-        """Check how well search finds the answers to your test questions.
+    def evaluate(
+        self,
+        questions: str | Path | Sequence[Mapping[str, Any]],
+        *,
+        answers: bool = False,
+        judge_llm: str | BaseChatModel | None = None,
+    ) -> EvalReport:
+        """Check how well search, and optionally the answers, do on your test questions.
 
         Each question is searched with the current settings (``top_k`` chunks, only in
         its ``file`` if given). Search is correct when a returned chunk holds the correct
-        answer and, if ``page`` is given, a returned chunk is from that page. No answering
-        model is called and the index is not changed.
+        answer and, if ``page`` is given, a returned chunk is from that page. The index is
+        not changed.
+
+        With ``answers=True`` each question is also asked as ``ask()`` does (stored prompt
+        rules included) and the reply is checked: first whether it says it does not know,
+        then an automatic match for short answers, then the AI judge (approximate) for the
+        rest. "Answer correct" needs every key fact and nothing contradicting it; for a
+        question with ``answer=None`` "I don't know" is correct.
 
         Args:
             questions: A list of dicts with ``question``, ``answer`` (``None`` when the
                 documents cannot answer it), and optionally ``file`` and ``page``; or the
                 path of a ``.json`` or ``.csv`` file with the same fields.
+            answers: Also ask each question and check the answer (much slower).
+            judge_llm: The model that judges answers, ``ollama:<model>`` or a chat model
+                object; ``None`` uses the chat model. A model of size class ``tiny`` (such as
+                the default ``qwen2:0.5b``) is refused as a judge.
 
         Returns:
-            An ``EvalReport``; ``print(report)`` shows the summary and the missed questions.
+            An ``EvalReport``; ``print(report)`` shows the summary and what went wrong.
 
         Raises:
             ConfigError: A question is invalid (the message names it and the field), the
-                file cannot be read, or no documents are indexed.
-            ModelNotInstalledError: The embedding model is not installed.
+                file cannot be read, no documents are indexed, or the judge is too small.
+            ModelNotInstalledError: A needed model is not installed.
             OllamaUnreachableError: Ollama cannot be reached.
         """
         started = time.perf_counter()
         checked = self._eval_questions(questions)
-        self._checker.require("embeddings")
+        judge, judge_label = self._judge_model(judge_llm) if answers else (None, None)
+        self._checker.require("embeddings", "llm") if answers else self._checker.require(
+            "embeddings"
+        )
         self._warn_stale(stacklevel=3)
         results = run_searches(self._store, self._embeddings, checked, self._settings.top_k)
+        if answers:
+            results = run_answers(
+                self._graph, results, judge, rules=self._rules, template=self._template
+            )
 
+        settings = {
+            "embeddings": self._embeddings_label,
+            "chunking": self._chunker.name,
+            "chunk_size": self._settings.chunk.chunk_size,
+            "top_k": self._settings.top_k,
+        }
+        if answers:
+            settings["llm"] = self._model_label
         index_seconds, index_pages, timed = self._index_timing
         measured = timed == {doc.file_hash for doc in self._store.documents()}
         return EvalReport(
             results=results,
-            settings={
-                "embeddings": self._embeddings_label,
-                "chunking": self._chunker.name,
-                "chunk_size": self._settings.chunk.chunk_size,
-                "top_k": self._settings.top_k,
-            },
+            settings=settings,
             search_seconds_median=statistics.median(r.search_seconds for r in results),
             total_seconds=time.perf_counter() - started,
             index_seconds=index_seconds if measured else None,
             index_pages=index_pages if measured else None,
+            answers=answers,
+            judge=judge_label,
         )
 
     def compare(
@@ -562,6 +593,8 @@ class ChatboxRAG:
         questions: str | Path | Sequence[Mapping[str, Any]],
         configs: Sequence[RAGConfig],
         *,
+        answers: bool = False,
+        judge_llm: str | BaseChatModel | None = None,
         progress: Progress = None,
     ) -> CompareReport:
         """Test several settings on your questions and find the best.
@@ -577,6 +610,10 @@ class ChatboxRAG:
             questions: As for ``evaluate()``: a list of dicts or a ``.json`` / ``.csv`` path.
             configs: The ``RAGConfig`` objects to test, for example
                 ``[RAGConfig(), RAGConfig(embeddings="ollama:bge-m3", top_k=8)]``.
+            answers: Also ask and check the answers, as ``evaluate(answers=True)``; then a
+                config's ``llm`` is used to answer.
+            judge_llm: The judge for every config, as in ``evaluate()``; ``None`` uses the
+                current chat model (not each config's).
             progress: ``True`` prints the plan, an estimate and progress to stderr. A
                 function ``f(done, total)`` gets chunk counts over all indexes, first
                 ``(0, total)`` before any work; if it raises, ``compare`` stops.
@@ -585,8 +622,9 @@ class ChatboxRAG:
             A ``CompareReport``; ``print(result)`` shows the table and the best config.
 
         Raises:
-            ConfigError: A question or config is invalid, or no documents are indexed.
-            ModelNotInstalledError: An embedding model is not installed (checked first).
+            ConfigError: A question or config is invalid, no documents are indexed, or the
+                judge is too small.
+            ModelNotInstalledError: A model is not installed (all are checked first).
             OllamaUnreachableError: Ollama cannot be reached.
         """
         started = time.perf_counter()
@@ -619,6 +657,14 @@ class ChatboxRAG:
             plans.append((resolved, chunker, name, label, key))
         for name in dict.fromkeys(plan[2] for plan in plans if plan[2] is not None):
             ModelChecker(self._url, None, name).require("embeddings")
+        judge, judge_label = self._judge_model(judge_llm) if answers else (None, None)
+        llms: list[tuple[BaseChatModel, str] | None] = [None] * len(configs)
+        if answers:
+            for llm_name in dict.fromkeys(parse_model_name(c.llm) for c in configs if c.llm):
+                ModelChecker(self._url, llm_name, None).require("llm")
+            if any(config.llm is None for config in configs):
+                self._checker.require("llm")
+            llms = [self._config_llm(c, plan[0]) for c, plan in zip(configs, plans, strict=True)]
 
         groups: dict[tuple[str, str, str], list[int]] = {}
         for number, plan in enumerate(plans):
@@ -658,20 +704,37 @@ class ChatboxRAG:
             try:
                 for number in members:
                     searched = time.perf_counter()
-                    top_k = plans[number][0].top_k
-                    results = run_searches(store, embeddings, checked, top_k)
+                    settings = plans[number][0]
+                    results = run_searches(store, embeddings, checked, settings.top_k)
+                    report_settings: dict[str, Any] = {
+                        "embeddings": label,
+                        "chunking": chunker.name,
+                        "chunk_size": resolved.chunk.chunk_size,
+                        "top_k": settings.top_k,
+                    }
+                    model = llms[number]
+                    if model is not None:
+                        graph = build_graph(
+                            store,
+                            embeddings,
+                            model[0],
+                            top_k=settings.top_k,
+                            min_score=settings.min_score,
+                        )
+                        template = settings.prompt_template or self._template
+                        results = run_answers(
+                            graph, results, judge, rules=self._rules, template=template
+                        )
+                        report_settings["llm"] = model[1]
                     reports[number] = EvalReport(
                         results=results,
-                        settings={
-                            "embeddings": label,
-                            "chunking": chunker.name,
-                            "chunk_size": resolved.chunk.chunk_size,
-                            "top_k": top_k,
-                        },
+                        settings=report_settings,
                         search_seconds_median=statistics.median(r.search_seconds for r in results),
                         total_seconds=index_seconds + time.perf_counter() - searched,
                         index_seconds=index_seconds,
                         index_pages=pages,
+                        answers=answers,
+                        judge=judge_label,
                     )
                     shared[number] = None if number == first else first
             finally:
@@ -687,6 +750,64 @@ class ChatboxRAG:
             best_index=best_config(done),
             total_seconds=time.perf_counter() - started,
         )
+
+    def _judge_model(self, judge_llm: Any) -> tuple[BaseChatModel, str]:
+        """The model that judges answers; a ``tiny`` model is refused before any work."""
+        too_small = (
+            "{label} is too small to judge answers reliably (size class tiny). Pass "
+            "judge_llm='ollama:<model>' with a model of about 7B or more, for example "
+            "'ollama:qwen2.5:7b'."
+        )
+        if judge_llm is None:
+            if self._llm_name is None:
+                return self._llm, self._model_label
+            if self._size_class == "tiny":
+                raise ConfigError(too_small.format(label=self._model_label))
+            name = self._llm_name
+        elif isinstance(judge_llm, BaseChatModel):
+            return judge_llm, _label(judge_llm, None)
+        elif isinstance(judge_llm, str):
+            name = parse_model_name(judge_llm)
+            installed = list_models(self._url)  # raises if the server cannot be reached
+            found = next((m for m in installed if normalize(m.name) == normalize(name)), None)
+            if found is None:
+                raise ModelNotInstalledError(missing_message(name, [m.name for m in installed]))
+            if size_class(name, found.parameter_size) == "tiny":
+                raise ConfigError(too_small.format(label=f"ollama:{name}"))
+        else:
+            raise ConfigError(
+                "judge_llm must be 'ollama:<name>', a LangChain chat model object or None; "
+                f"got {type(judge_llm).__name__}."
+            )
+        judge = build_chat_model(
+            name,
+            self._url,
+            temperature=0.0,
+            num_ctx=self._settings.num_ctx,
+            max_tokens=JUDGE_MAX_TOKENS,
+            seed=None,
+            keep_alive=self._settings.keep_alive,
+        )
+        return judge, f"ollama:{name}"
+
+    def _config_llm(self, config: RAGConfig, settings: Any) -> tuple[BaseChatModel, str]:
+        """The chat model that answers for one ``compare()`` config."""
+        name = parse_model_name(config.llm) if config.llm else self._llm_name
+        unchanged = all(
+            getattr(settings, key) == getattr(self._settings, key) for key in _MODEL_SETTINGS
+        )
+        if name is None or (config.llm is None and unchanged):
+            return self._llm, self._model_label
+        llm = build_chat_model(
+            name,
+            self._url,
+            temperature=settings.temperature,
+            num_ctx=settings.num_ctx,
+            max_tokens=settings.max_tokens,
+            seed=settings.seed,
+            keep_alive=settings.keep_alive,
+        )
+        return llm, f"ollama:{name}"
 
     def _eval_questions(self, questions: Any) -> list[Question]:
         """Read and check test questions against the indexed files."""

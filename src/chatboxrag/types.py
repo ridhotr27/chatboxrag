@@ -1,5 +1,6 @@
 """Result types such as Answer and Source."""
 
+import statistics
 from collections.abc import Generator, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -370,6 +371,18 @@ class EvalResult:
             returned chunk is from that page). ``None`` when ``answer`` is ``None``.
         sources: What search returned, best first. The text comes from the PDF.
         search_seconds: How long the search took.
+        reply: The model's answer (``answers=True`` only), else ``None``.
+        answer_correct: Whether the reply gives every key fact of ``answer`` and nothing
+            that contradicts it. ``None`` without ``answers=True`` or when ``answer`` is
+            ``None``.
+        idk_correct: For a question the documents cannot answer: whether the reply says it
+            does not know. ``None`` otherwise.
+        refused: Whether the reply says it does not know (``answers=True`` only).
+        decided_by: What decided the answer result: ``"refusal"``, ``"automatic"`` or
+            ``"judge"`` (approximate), or ``None``.
+        judge_reason: The judge's one-sentence reason, when the judge decided.
+        answer_seconds: How long the model took to answer.
+        judge_seconds: How long the judge took (not part of ``answer_seconds``).
     """
 
     question: str
@@ -379,6 +392,19 @@ class EvalResult:
     search_correct: bool | None
     sources: list[Source]
     search_seconds: float
+    reply: str | None = None
+    answer_correct: bool | None = None
+    idk_correct: bool | None = None
+    refused: bool | None = None
+    decided_by: str | None = None
+    judge_reason: str = ""
+    answer_seconds: float | None = None
+    judge_seconds: float | None = None
+
+
+def _share(count: int, total: int) -> str:
+    """``62% (13/21)``, or ``-`` without questions."""
+    return f"{count / total:.0%} ({count}/{total})" if total else "-"
 
 
 @dataclass(frozen=True)
@@ -387,13 +413,16 @@ class EvalReport:
 
     Attributes:
         results: One result per question, in the order given.
-        settings: What was tested: ``embeddings``, ``chunking``, ``chunk_size``, ``top_k``.
+        settings: What was tested: ``embeddings``, ``chunking``, ``chunk_size``, ``top_k``,
+            and with ``answers=True`` also ``llm``.
         search_seconds_median: Search time per question (median).
         total_seconds: Time for the whole evaluation.
         index_seconds: Time to build the current index, when this object built it with
             ``add()`` or ``reindex()``; ``None`` (not measured) otherwise, for example
             after ``load()``, ``import_file()`` or ``remove()``.
         index_pages: Pages in the index that ``index_seconds`` covers, or ``None``.
+        answers: Whether the answers were checked (``answers=True``).
+        judge: The model that judged the answers the automatic checks could not decide.
     """
 
     results: list[EvalResult]
@@ -402,6 +431,8 @@ class EvalReport:
     total_seconds: float
     index_seconds: float | None = None
     index_pages: int | None = None
+    answers: bool = False
+    judge: str | None = None
 
     @property
     def n_questions(self) -> int:
@@ -429,63 +460,188 @@ class EvalReport:
         return self.search_correct / self.n_answerable if self.n_answerable else None
 
     @property
+    def answer_correct(self) -> int:
+        """Answerable questions whose answer was correct (``answers=True``)."""
+        return sum(1 for result in self.results if result.answer_correct)
+
+    @property
+    def answer_correct_rate(self) -> float | None:
+        """``answer_correct / n_answerable``; ``None`` without answers or questions."""
+        if not self.answers or not self.n_answerable:
+            return None
+        return self.answer_correct / self.n_answerable
+
+    @property
+    def idk_correct(self) -> int:
+        """Unanswerable questions where the model said it does not know."""
+        return sum(1 for result in self.results if result.idk_correct)
+
+    @property
+    def idk_correct_rate(self) -> float | None:
+        """``idk_correct / n_unanswerable``; ``None`` without answers or such questions."""
+        if not self.answers or not self.n_unanswerable:
+            return None
+        return self.idk_correct / self.n_unanswerable
+
+    @property
     def misses(self) -> list[EvalResult]:
         """Answerable questions where search was not correct, in the order given."""
         return [result for result in self.results if result.search_correct is False]
 
+    @property
+    def wrong_answers(self) -> list[EvalResult]:
+        """Answers that were not correct, and made-up answers to unanswerable questions."""
+        return [
+            result
+            for result in self.results
+            if result.answer_correct is False or result.idk_correct is False
+        ]
+
+    @property
+    def why_failed(self) -> dict[str, int]:
+        """Why answerable questions were not answered correctly; each counts once.
+
+        ``said_idk``: the model said it does not know. ``search_wrong``: search did not
+        find the answer. ``answer_wrong``: search found it, but the answer was wrong.
+        """
+        counts = {"said_idk": 0, "search_wrong": 0, "answer_wrong": 0}
+        for result in self.results:
+            if result.answer_correct is not False:
+                continue
+            if result.refused:
+                counts["said_idk"] += 1
+            elif not result.search_correct:
+                counts["search_wrong"] += 1
+            else:
+                counts["answer_wrong"] += 1
+        return counts
+
+    @property
+    def n_judged(self) -> int:
+        """Answers decided by the AI judge (approximate)."""
+        return sum(1 for result in self.results if result.decided_by == "judge")
+
+    @property
+    def answer_seconds_median(self) -> float | None:
+        """Answer time per question (median), with ``answers=True``."""
+        times = [r.answer_seconds for r in self.results if r.answer_seconds is not None]
+        return statistics.median(times) if times else None
+
+    @property
+    def answer_seconds_slowest(self) -> float | None:
+        """The slowest answer, with ``answers=True``."""
+        times = [r.answer_seconds for r in self.results if r.answer_seconds is not None]
+        return max(times) if times else None
+
+    @property
+    def judge_seconds(self) -> float:
+        """Total time spent judging (kept out of the answer time)."""
+        return sum(r.judge_seconds or 0.0 for r in self.results)
+
     def __str__(self) -> str:
-        """Readable summary: counts, search correct, times and the missed questions."""
+        """Readable summary: the results, times, why answers failed and what was missed."""
         settings = self.settings
+        model = f", llm {_show(str(settings['llm']), 60)}" if "llm" in settings else ""
         lines = [
             f"{self.n_questions} questions: {self.n_answerable} answerable, "
             f'{self.n_unanswerable} should be "I don\'t know"',
             f"Settings: {_show(str(settings.get('embeddings')), 80)}, "
             f"{settings.get('chunking')} {settings.get('chunk_size')}, "
-            f"top_k {settings.get('top_k')}",
+            f"top_k {settings.get('top_k')}{model}",
             "",
         ]
-        rate = self.search_correct_rate
+        search = _share(self.search_correct, self.n_answerable)
         lines.append(
-            "  search correct   "
-            + (
-                f"{rate:.0%} ({self.search_correct}/{self.n_answerable})"
-                if rate is not None
-                else "- (no answerable questions)"
-            )
+            "  search correct          "
+            + (search if self.n_answerable else "- (no answerable questions)")
         )
+        if self.answers:
+            judged = ""
+            if self.n_judged:
+                judge = _show(self.judge or "", 60)
+                judged = f"   approximate: {self.n_judged} decided by the AI judge ({judge})"
+            lines.append(
+                f"  answer correct          {_share(self.answer_correct, self.n_answerable)}"
+                + judged
+            )
+            lines.append(
+                f'  "I don\'t know" correct  {_share(self.idk_correct, self.n_unanswerable)}'
+            )
         if self.index_seconds is not None and self.index_pages:
             lines.append(
-                f"  index time       {_seconds(self.index_seconds)} "
+                f"  index time              {_seconds(self.index_seconds)} "
                 f"({self.index_seconds / self.index_pages:.2f} s per page, "
                 f"{self.index_pages} pages)"
             )
         else:
-            lines.append("  index time       not measured (index not built by this object)")
-        lines.append(f"  search time      {self.search_seconds_median:.2f} s per question (median)")
-        lines.append(f"  total time       {_seconds(self.total_seconds)}")
+            lines.append("  index time              not measured (index not built by this object)")
+        lines.append(
+            f"  search time             {self.search_seconds_median:.2f} s per question (median)"
+        )
+        if self.answers and self.answer_seconds_median is not None:
+            lines.append(
+                f"  answer time             {self.answer_seconds_median:.1f} s per question "
+                f"(median), slowest {self.answer_seconds_slowest or 0:.1f} s"
+            )
+            if self.n_judged:
+                lines.append(
+                    f"  judge time              {_seconds(self.judge_seconds)} in all "
+                    "(not in the answer time)"
+                )
+        lines.append(f"  total time              {_seconds(self.total_seconds)}")
         if self.n_answerable:
             lines += [
                 "",
                 f"{self.n_answerable} answerable questions: each one is "
                 f"{1 / self.n_answerable:.0%} of the score.",
             ]
+        if self.answers and any(self.why_failed.values()):
+            why = self.why_failed
+            lines += [
+                "",
+                "Why answers failed:",
+                f"  search wrong                                  {why['search_wrong']:>3}"
+                "  -> try other settings",
+                f"  search correct, answer wrong                  {why['answer_wrong']:>3}"
+                "  -> try a stronger model",
+                f'  said "I don\'t know" but should have answered  {why["said_idk"]:>3}',
+            ]
         if self.misses:
-            lines += ["", f"Missed ({len(self.misses)}):"]
+            lines += ["", f"Missed by search ({len(self.misses)}):"]
             for miss in self.misses:
-                lines.append(
-                    f"  {_show(miss.question, 120)!r}  expected {_show(miss.answer or '', 80)!r}"
-                )
-                if not miss.sources:
-                    lines.append("    search returned nothing")
-                for number, source in enumerate(miss.sources[:3]):
-                    label = "    search returned: " if number == 0 else " " * 21
-                    lines.append(
-                        f"{label}{_show(source.file, 60)} p.{source.page} "
-                        f"{_show(' '.join(source.text.split()), 70)!r}"
-                    )
-                if len(miss.sources) > 3:
-                    lines.append(" " * 21 + f"... {len(miss.sources) - 3} more in report.misses")
+                lines += _describe(miss, show_reply=self.answers)
+        wrong = [r for r in self.wrong_answers if r.search_correct]
+        if wrong:
+            lines += ["", f"Answer not correct although search was ({len(wrong)}):"]
+            for result in wrong:
+                lines += _describe(result, show_reply=True)
+        made_up = [r for r in self.results if r.idk_correct is False]
+        if made_up:
+            lines += ["", f'Answered although it should say "I don\'t know" ({len(made_up)}):']
+            for result in made_up:
+                lines += _describe(result, show_reply=True)
         return "\n".join(lines)
+
+
+def _describe(result: EvalResult, *, show_reply: bool) -> list[str]:
+    """Lines for one question in a report: question, answers, sources, judge reason."""
+    expected = 'none (should be "I don\'t know")' if result.answer is None else result.answer
+    lines = [f"  {_show(result.question, 120)!r}  expected {_show(expected, 80)!r}"]
+    if show_reply and result.reply is not None:
+        lines.append(f"    reply: {_show(' '.join(result.reply.split()), 120)!r}")
+        if result.decided_by == "judge" and result.judge_reason:
+            lines.append(f"    judge (approximate): {_show(result.judge_reason, 120)}")
+    if not result.sources:
+        lines.append("    search returned nothing")
+    for number, source in enumerate(result.sources[:3]):
+        label = "    search returned: " if number == 0 else " " * 21
+        lines.append(
+            f"{label}{_show(source.file, 60)} p.{source.page} "
+            f"{_show(' '.join(source.text.split()), 70)!r}"
+        )
+    if len(result.sources) > 3:
+        lines.append(" " * 21 + f"... {len(result.sources) - 3} more in the result's sources")
+    return lines
 
 
 def _seconds(value: float) -> str:
@@ -508,8 +664,9 @@ class CompareReport:
         settings: The settings each config sets, as ``reindex(**...)`` takes them.
         shared_with: Per config, the position of an earlier config whose index it
             reused, or ``None`` when its index was built for it.
-        best_index: Position of the best config (most "search correct", then the
-            faster index), or ``None`` without answerable questions.
+        best_index: Position of the best config, or ``None`` without answerable questions.
+            Search only: most "search correct", then the faster index. With answers: most
+            "answer correct", then "I don't know" correct, then search correct.
         total_seconds: Time for the whole comparison.
     """
 
@@ -530,28 +687,34 @@ class CompareReport:
         """The best config's label, or ``None``."""
         return None if self.best_index is None else self.labels[self.best_index]
 
+    def _score(self, number: int) -> int:
+        """What the ranking uses: answer correct with ``answers=True``, else search correct."""
+        report = self.reports[number]
+        return report.answer_correct if report.answers else report.search_correct
+
     def __str__(self) -> str:
-        """Readable table, best first, with the near-tie note and the best config's misses."""
+        """Readable table, best first, with the near-tie note and the best config's details."""
         first = self.reports[0]
+        answers = first.answers
+        measure = "answer correct" if answers else "search correct"
         lines = [
             f"{len(self.labels)} configurations, {first.n_questions} questions: "
             f'{first.n_answerable} answerable, {first.n_unanswerable} should be "I don\'t know"',
             "",
         ]
-        width = max(len("configuration"), *(len(_show(label, 60)) for label in self.labels))
         order = sorted(
             range(len(self.reports)),
-            key=lambda n: (n != self.best_index, -self.reports[n].search_correct, n),
+            key=lambda n: (n != self.best_index, -self._score(n), n),
         )
+        header = ["configuration", "search correct"]
+        if answers:
+            header += ["answer correct", '"I don\'t know" correct']
+        header += ["index time", "search /q"]
+        if answers:
+            header.append("answer /q (median)")
         rows = []
         for number in order:
             report = self.reports[number]
-            rate = report.search_correct_rate
-            correct = (
-                "-"
-                if rate is None
-                else f"{rate:.0%} ({report.search_correct}/{report.n_answerable})"
-            )
             shared = self.shared_with[number]
             if shared is not None:
                 index = f"same index as {_show(self.labels[shared], 30)}"
@@ -562,42 +725,67 @@ class CompareReport:
                 )
             else:
                 index = "-"
-            rows.append((_show(self.labels[number], 60), correct, index, report))
-        index_width = max(len("index time"), *(len(row[2]) for row in rows))
-        lines.append(
-            f"  {'configuration':<{width}}  {'search correct':<14}  "
-            f"{'index time':<{index_width}}  search /q"
-        )
-        for label, correct, index, report in rows:
-            lines.append(
-                f"  {label:<{width}}  {correct:<14}  {index:<{index_width}}  "
-                f"{report.search_seconds_median:.2f} s"
-            )
+            row = [
+                _show(self.labels[number], 60),
+                _share(report.search_correct, report.n_answerable),
+            ]
+            if answers:
+                row += [
+                    _share(report.answer_correct, report.n_answerable),
+                    _share(report.idk_correct, report.n_unanswerable),
+                ]
+            row += [index, f"{report.search_seconds_median:.2f} s"]
+            if answers:
+                median = report.answer_seconds_median
+                row.append("-" if median is None else f"{median:.1f} s")
+            rows.append(row)
+        widths = [max(len(header[c]), *(len(row[c]) for row in rows)) for c in range(len(header))]
+        for row in [header, *rows]:
+            cells = (f"{cell:<{width}}" for cell, width in zip(row, widths, strict=True))
+            lines.append(("  " + "  ".join(cells)).rstrip())
         lines.append("")
         if self.best_index is None:
             lines.append("No answerable questions, so there is no best configuration.")
         else:
-            best = self.reports[self.best_index]
-            lines.append(f"Best: {_show(self.labels[self.best_index], 60)}.")
+            best = self.best_index
+            lines.append(f"Best: {_show(self.labels[best], 60)}.")
             if len(self.reports) > 1:
                 runner = max(
-                    (n for n in range(len(self.reports)) if n != self.best_index),
-                    key=lambda n: (self.reports[n].search_correct, -n),
+                    (n for n in range(len(self.reports)) if n != best),
+                    key=lambda n: (self._score(n), -n),
                 )
                 name = _show(self.labels[runner], 60)
-                gap = best.search_correct - self.reports[runner].search_correct
+                gap = self._score(best) - self._score(runner)
                 if gap == 0:
-                    lines.append(f"Tied with {name} on search correct.")
+                    lines.append(f"Tied with {name} on {measure}.")
                 elif gap <= NEAR_TIE_QUESTIONS:
                     word = "question" if gap == 1 else "questions"
-                    lines.append(f"The gap to {name} is {gap} {word}, which may be chance.")
+                    lines.append(
+                        f"The gap to {name} is {gap} {word} ({measure}), which may be chance."
+                    )
             lines.append("Apply it with: rag.reindex(**result.best)")
-            if best.n_answerable:
+            if self.reports[best].n_answerable:
                 lines.append(
-                    f"Each answerable question is {1 / best.n_answerable:.0%} of the score."
+                    f"Each answerable question is {1 / self.reports[best].n_answerable:.0%} "
+                    "of the score."
                 )
+        if answers and first.judge:
+            lines.append(
+                f"Answers the automatic checks could not decide were judged by "
+                f"{_show(first.judge, 60)} (approximate)."
+            )
         lines.append(f"Total test time: {_seconds(self.total_seconds)}.")
-        if self.best_index is not None and self.reports[self.best_index].misses:
+        if self.best_index is not None:
             text = str(self.reports[self.best_index])
-            lines += ["", "Best configuration:", text[text.index("Missed (") :]]
+            starts = [
+                text.find(marker)
+                for marker in (
+                    "\nWhy answers failed:",
+                    "\nMissed by search (",
+                    "\nAnswer not correct",
+                )
+                if marker in text
+            ]
+            if starts:
+                lines += ["", "Best configuration:", text[min(starts) + 1 :]]
         return "\n".join(lines)
