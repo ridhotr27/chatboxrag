@@ -5,6 +5,7 @@ callers store the result only after the whole job succeeded.
 """
 
 import sys
+import time
 from collections.abc import Callable, Sequence
 
 from langchain_core.embeddings import Embeddings
@@ -42,6 +43,47 @@ class StderrProgress:
             self._last_step = percent // 10
             sys.stderr.write(line + "\n")
         sys.stderr.flush()
+
+
+class StderrCompareProgress:
+    """Progress of ``compare()`` on stderr: the plan with an estimate, then each index.
+
+    Nothing from the documents is printed, only counts, times and setting labels.
+    """
+
+    def __init__(self) -> None:
+        """Start the clock."""
+        self._started = time.perf_counter()
+        self._last_step = -1
+
+    def start(self, configs: int, indexes: int, chunks: int) -> None:
+        """Say what will be built."""
+        sys.stderr.write(
+            f"compare: {configs} configurations, {indexes} index(es) to build, "
+            f"{chunks} chunks to embed\n"
+        )
+        sys.stderr.flush()
+
+    def index(self, number: int, total: int, label: str) -> None:
+        """Say which index is being built."""
+        sys.stderr.write(f"index {number}/{total}: {label}\n")
+        sys.stderr.flush()
+
+    def __call__(self, done: int, total: int) -> None:
+        """Show ``done`` of ``total`` chunks over all indexes, with the time left."""
+        if total <= 0:
+            return
+        percent = 100 * done // total
+        elapsed = time.perf_counter() - self._started
+        left = ""
+        if 0 < done < total:
+            seconds = elapsed / done * (total - done)
+            left = f", about {seconds / 60:.0f} min left" if seconds >= 90 else ", under 2 min left"
+        line = f"embedding {done}/{total} chunks ({percent}%){left}"
+        if done >= total or percent // 10 > self._last_step:
+            self._last_step = percent // 10
+            sys.stderr.write(line + "\n")
+            sys.stderr.flush()
 
 
 def make_progress(progress: Progress) -> ProgressCallback | None:

@@ -3,9 +3,11 @@
 import contextlib
 import logging
 import math
+import statistics
 import sys
+import time
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +25,7 @@ from chatboxrag.chunking import (
     make_chunker,
 )
 from chatboxrag.config import (
+    MODEL_SETTINGS,
     IndexStatus,
     RAGConfig,
     context_budget_problem,
@@ -41,6 +44,17 @@ from chatboxrag.errors import (
     ModelNotInstalledError,
     did_you_mean,
 )
+from chatboxrag.evaluate import (
+    Question,
+    best_config,
+    check_configs,
+    check_questions,
+    config_label,
+    read_questions,
+    run_searches,
+    set_values,
+    unique_labels,
+)
 from chatboxrag.export import read_rag, write_rag
 from chatboxrag.formats import IndexData, make_limits, select_documents
 from chatboxrag.graph import (
@@ -52,7 +66,9 @@ from chatboxrag.graph import (
 )
 from chatboxrag.ingest import (
     Progress,
+    StderrCompareProgress,
     chunk_and_embed,
+    chunk_documents,
     embed_chunks,
     make_progress,
     rebuild_store,
@@ -89,8 +105,10 @@ from chatboxrag.types import (
     Answer,
     AnswerStream,
     CheckResult,
+    CompareReport,
     ConfigChange,
     DocumentSummary,
+    EvalReport,
     Recommendation,
     SizeClass,
     Source,
@@ -134,6 +152,19 @@ def _label(model: object, name: str | None) -> str:
     return f"ollama:{name}" if name is not None else f"<{type(model).__name__} object>"
 
 
+def _pick_model(name: str, given: Any, configured: str | None, default: str) -> Any:
+    """The model from the argument or from ``RAGConfig``; both must agree if both are set."""
+    if given is None:
+        return configured or default
+    if configured is None or (isinstance(given, str) and same_model(given, configured)):
+        return given
+    shown = given if isinstance(given, str) else f"<{type(given).__name__} object>"
+    raise ConfigError(
+        f"{name} is given twice, as ChatboxRAG({name}={shown!r}) and "
+        f"RAGConfig({name}={configured!r}); give it once."
+    )
+
+
 class ChatboxRAG:
     """Add PDFs, then ask questions about them with a local model.
 
@@ -143,8 +174,8 @@ class ChatboxRAG:
 
     def __init__(
         self,
-        llm: str | BaseChatModel = DEFAULT_LLM,
-        embeddings: str | Embeddings = DEFAULT_EMBEDDINGS,
+        llm: str | BaseChatModel | None = None,
+        embeddings: str | Embeddings | None = None,
         config: RAGConfig | None = None,
         base_url: str | None = None,
     ) -> None:
@@ -154,15 +185,22 @@ class ChatboxRAG:
         object is still created; the calls that need the model raise later.
 
         Args:
-            llm: ``ollama:<model>``, or a ready LangChain chat model.
+            llm: ``ollama:<model>``, or a ready LangChain chat model. ``None`` uses
+                ``config.llm``, else ``ollama:qwen2:0.5b``.
             embeddings: ``ollama:<model>``, or a ready LangChain embeddings object.
+                ``None`` uses ``config.embeddings``, else ``ollama:nomic-embed-text``.
             config: Settings; anything unset uses its fallback.
             base_url: Ollama address; defaults to ``OLLAMA_HOST``, then localhost.
 
         Raises:
-            ConfigError: A model name, address or setting is invalid.
+            ConfigError: A model name, address or setting is invalid, or a model is
+                given both here and in ``config`` with different values.
         """
         config = config or RAGConfig()
+        llm = _pick_model("llm", llm, config.llm, DEFAULT_LLM)
+        embeddings = _pick_model("embeddings", embeddings, config.embeddings, DEFAULT_EMBEDDINGS)
+        # The models are tracked below, so the stored config never holds them.
+        config = replace(config, llm=None, embeddings=None)
         self._config = config
         self._settings = resolve(config)
         llm_name = parse_model_name(llm) if isinstance(llm, str) else None
@@ -201,6 +239,9 @@ class ChatboxRAG:
         self._target_label = self._embeddings_label
         self._checker = ModelChecker(url, llm_name, embeddings_name, self._settings.llm_size_class)
         self._chunk_size_checked = False
+        # Seconds and PDF pages spent building the index by add()/reindex(), and the
+        # documents they cover; evaluate() reports it only if they match the index.
+        self._index_timing: tuple[float, int, frozenset[str]] = (0.0, 0, frozenset())
 
         self._chunker = make_chunker(self._settings.chunking, self._settings.chunk)
         self._warn_chunk_settings(config)
@@ -270,6 +311,7 @@ class ChatboxRAG:
             OllamaUnreachableError: Ollama cannot be reached.
         """
         callback = make_progress(progress)
+        started = time.perf_counter()
         self._sync_empty_index()
         self._checker.require("embeddings")
         stale = self._stale()
@@ -292,6 +334,12 @@ class ChatboxRAG:
             self._store.add(chunks, vectors, [doc])
         for file_hash in outdated - {step.file_hash for step in plan if step.status != "skipped"}:
             self._store.remove(file_hash)
+        seconds, pages, timed = self._index_timing
+        self._index_timing = (
+            seconds + time.perf_counter() - started,
+            pages + sum(doc.page_count for doc in todo),
+            timed | {doc.file_hash for doc in todo},
+        )
 
         counts = {doc.file_hash: doc.n_chunks for doc in self._store.documents()}
         return [
@@ -465,6 +513,192 @@ class ChatboxRAG:
             files=self._file_filter(files),
         )
 
+    def evaluate(self, questions: str | Path | Sequence[Mapping[str, Any]]) -> EvalReport:
+        """Check how well search finds the answers to your test questions.
+
+        Each question is searched with the current settings (``top_k`` chunks, only in
+        its ``file`` if given). Search is correct when a returned chunk holds the correct
+        answer and, if ``page`` is given, a returned chunk is from that page. No answering
+        model is called and the index is not changed.
+
+        Args:
+            questions: A list of dicts with ``question``, ``answer`` (``None`` when the
+                documents cannot answer it), and optionally ``file`` and ``page``; or the
+                path of a ``.json`` or ``.csv`` file with the same fields.
+
+        Returns:
+            An ``EvalReport``; ``print(report)`` shows the summary and the missed questions.
+
+        Raises:
+            ConfigError: A question is invalid (the message names it and the field), the
+                file cannot be read, or no documents are indexed.
+            ModelNotInstalledError: The embedding model is not installed.
+            OllamaUnreachableError: Ollama cannot be reached.
+        """
+        started = time.perf_counter()
+        checked = self._eval_questions(questions)
+        self._checker.require("embeddings")
+        self._warn_stale(stacklevel=3)
+        results = run_searches(self._store, self._embeddings, checked, self._settings.top_k)
+
+        index_seconds, index_pages, timed = self._index_timing
+        measured = timed == {doc.file_hash for doc in self._store.documents()}
+        return EvalReport(
+            results=results,
+            settings={
+                "embeddings": self._embeddings_label,
+                "chunking": self._chunker.name,
+                "chunk_size": self._settings.chunk.chunk_size,
+                "top_k": self._settings.top_k,
+            },
+            search_seconds_median=statistics.median(r.search_seconds for r in results),
+            total_seconds=time.perf_counter() - started,
+            index_seconds=index_seconds if measured else None,
+            index_pages=index_pages if measured else None,
+        )
+
+    def compare(
+        self,
+        questions: str | Path | Sequence[Mapping[str, Any]],
+        configs: Sequence[RAGConfig],
+        *,
+        progress: Progress = None,
+    ) -> CompareReport:
+        """Test several settings on your questions and find the best.
+
+        Each config changes only the settings it sets; the others stay as they are now.
+        For each config an index is built aside from the stored page text (the PDFs are
+        not needed), with its index time measured, then every question is searched and
+        scored as in ``evaluate()``. Configs that need the same index (same embedding
+        model and chunking) share it. Your own index and settings are never changed:
+        apply the winner with ``rag.reindex(**result.best)``.
+
+        Args:
+            questions: As for ``evaluate()``: a list of dicts or a ``.json`` / ``.csv`` path.
+            configs: The ``RAGConfig`` objects to test, for example
+                ``[RAGConfig(), RAGConfig(embeddings="ollama:bge-m3", top_k=8)]``.
+            progress: ``True`` prints the plan, an estimate and progress to stderr. A
+                function ``f(done, total)`` gets chunk counts over all indexes, first
+                ``(0, total)`` before any work; if it raises, ``compare`` stops.
+
+        Returns:
+            A ``CompareReport``; ``print(result)`` shows the table and the best config.
+
+        Raises:
+            ConfigError: A question or config is invalid, or no documents are indexed.
+            ModelNotInstalledError: An embedding model is not installed (checked first).
+            OllamaUnreachableError: Ollama cannot be reached.
+        """
+        started = time.perf_counter()
+        configs = check_configs(configs)
+        printer = StderrCompareProgress() if progress is True else None
+        callback = printer or make_progress(progress)
+        checked = self._eval_questions(questions)
+        docs = self._store.stored_documents()
+        if {doc.file_hash for doc in self._store.documents()} - {doc.file_hash for doc in docs}:
+            raise ConfigError(
+                "some indexed documents have no stored pages, so they cannot be compared; "
+                "add the PDFs again."
+            )
+
+        # Plan every config; all checks happen before the first index is built.
+        plans = []
+        for config in configs:
+            changes = {
+                name: getattr(config, name)
+                for name in set_values(config)
+                if name not in MODEL_SETTINGS
+            }
+            resolved = resolve(merge_config(self._config, changes))
+            chunker = make_chunker(resolved.chunking, resolved.chunk)
+            name = self._target_name
+            if config.embeddings is not None:
+                name = parse_model_name(config.embeddings)
+            label = self._target_label if config.embeddings is None else f"ollama:{name}"
+            key = (label, repr(sorted(chunking_info(chunker)["settings"].items())), chunker.name)
+            plans.append((resolved, chunker, name, label, key))
+        for name in dict.fromkeys(plan[2] for plan in plans if plan[2] is not None):
+            ModelChecker(self._url, None, name).require("embeddings")
+
+        groups: dict[tuple[str, str, str], list[int]] = {}
+        for number, plan in enumerate(plans):
+            groups.setdefault(plan[4], []).append(number)
+        sizes = {
+            key: sum(len(chunks) for chunks in chunk_documents(docs, plans[members[0]][1]))
+            for key, members in groups.items()
+        }
+        total = sum(sizes.values())
+        if printer is not None:
+            printer.start(len(configs), len(groups), total)
+        elif callback is not None:
+            callback(0, total)  # the estimate; raising here cancels before any work
+
+        reports: list[EvalReport | None] = [None] * len(configs)
+        shared: list[int | None] = [None] * len(configs)
+        pages = sum(doc.page_count for doc in docs)
+        done_before = 0
+        for step, (key, members) in enumerate(groups.items(), 1):
+            first = members[0]
+            resolved, chunker, name, label, _ = plans[first]
+            embeddings = (
+                self._target_embeddings
+                if label == self._target_label
+                else OllamaEmbedder(name or "", self._url, resolved.keep_alive)
+            )
+            if printer is not None:
+                printer.index(step, len(groups), config_label(configs[first]))
+
+            def report_done(done: int, _total: int, offset: int = done_before) -> None:
+                if callback is not None:
+                    callback(offset + done, total)
+
+            built = time.perf_counter()
+            store = rebuild_store(docs, chunker, embeddings, label, progress=report_done)
+            index_seconds = time.perf_counter() - built
+            try:
+                for number in members:
+                    searched = time.perf_counter()
+                    top_k = plans[number][0].top_k
+                    results = run_searches(store, embeddings, checked, top_k)
+                    reports[number] = EvalReport(
+                        results=results,
+                        settings={
+                            "embeddings": label,
+                            "chunking": chunker.name,
+                            "chunk_size": resolved.chunk.chunk_size,
+                            "top_k": top_k,
+                        },
+                        search_seconds_median=statistics.median(r.search_seconds for r in results),
+                        total_seconds=index_seconds + time.perf_counter() - searched,
+                        index_seconds=index_seconds,
+                        index_pages=pages,
+                    )
+                    shared[number] = None if number == first else first
+            finally:
+                store.close()
+            done_before += sizes[key]
+
+        done = [report for report in reports if report is not None]
+        return CompareReport(
+            labels=unique_labels([config_label(config) for config in configs]),
+            reports=done,
+            settings=[set_values(config) for config in configs],
+            shared_with=shared,
+            best_index=best_config(done),
+            total_seconds=time.perf_counter() - started,
+        )
+
+    def _eval_questions(self, questions: Any) -> list[Question]:
+        """Read and check test questions against the indexed files."""
+        if isinstance(questions, Mapping):
+            raise ConfigError("questions must be a list of dicts (or a file path), not one dict.")
+        rows = read_questions(questions) if isinstance(questions, str | Path) else questions
+        indexed = self.documents
+        checked = check_questions(rows, indexed)
+        if not indexed:
+            raise ConfigError("no documents are indexed: add() PDFs first.")
+        return checked
+
     def remove(self, file: str) -> bool:
         """Delete one file's chunks. Returns ``False`` if no such file is indexed."""
         hashes = [doc.file_hash for doc in self._store.documents() if doc.file == file]
@@ -554,6 +788,7 @@ class ChatboxRAG:
             OllamaUnreachableError: Ollama cannot be reached.
         """
         callback = make_progress(progress)
+        started = time.perf_counter()
         if settings:
             self._configure(settings, stacklevel=4)
         docs = self._store.stored_documents()
@@ -582,6 +817,11 @@ class ChatboxRAG:
         self._use_target_embeddings()  # also rebuilds the graph around the new store
         old_store.close()
         self._chunk_size_checked = False
+        self._index_timing = (
+            time.perf_counter() - started,
+            sum(doc.page_count for doc in docs),
+            frozenset(doc.file_hash for doc in docs),
+        )
         return self.document_info()
 
     def save(self, path: str | Path, *, overwrite: bool = False) -> None:

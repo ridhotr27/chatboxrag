@@ -20,6 +20,7 @@ from chatboxrag.chunking import (
     default_overlap,
 )
 from chatboxrag.errors import ConfigError, did_you_mean
+from chatboxrag.models import parse_model_name
 from chatboxrag.prompts import check_template
 from chatboxrag.recommend import (
     BUDGET_CHARS_PER_TOKEN,
@@ -37,6 +38,9 @@ from chatboxrag.recommend import (
     TOP_K,
 )
 from chatboxrag.types import SizeClass
+
+# The model settings: RAGConfig fields that pick models (also configure() settings).
+MODEL_SETTINGS = ("llm", "embeddings")
 
 
 # The fallbacks live in the table in recommend.py (SPEC §6, §7); the names are kept here.
@@ -68,6 +72,10 @@ class RAGConfig:
             ``{question}`` fields; ``None`` uses the built-in prompt.
         keep_alive: Seconds a model stays loaded after a request; -1 keeps it loaded.
         llm_size_class: Overrides the detected size class of the language model.
+        llm: Chat model name, ``ollama:<model>``; the same as ``ChatboxRAG(llm=...)``.
+            A ready model object goes to ``ChatboxRAG(llm=...)``, not here.
+        embeddings: Embedding model name, ``ollama:<model>``; the same as
+            ``ChatboxRAG(embeddings=...)``. Used by ``compare()`` to test other models.
     """
 
     chunk_size: int | None = None
@@ -90,6 +98,8 @@ class RAGConfig:
     prompt_template: str | None = None
     keep_alive: int | None = None
     llm_size_class: SizeClass | None = None
+    llm: str | None = None
+    embeddings: str | None = None
 
     def __post_init__(self) -> None:
         """Reject values that can never work.
@@ -133,6 +143,17 @@ class RAGConfig:
                 f"llm_size_class must be one of {', '.join(classes)}; "
                 f"got {self.llm_size_class!r}.{did_you_mean(self.llm_size_class, classes)}"
             )
+        for name in MODEL_SETTINGS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise ConfigError(
+                    f"{name} in RAGConfig must be a model name such as 'ollama:<model>'; "
+                    f"got {type(value).__name__}. Pass a model object to "
+                    f"ChatboxRAG({name}=...) instead."
+                )
+            parse_model_name(value)  # raises for a malformed or cloud name
         if self.prompt_template is not None:
             check_template(self.prompt_template)
         if self.chunking is not None:
@@ -258,9 +279,9 @@ def context_budget_problem(settings: Settings) -> str | None:
 
 # --- changing settings ---------------------------------------------------------------
 
-CONFIG_FIELDS = tuple(f.name for f in fields(RAGConfig))
-# Settings of configure() that are not RAGConfig fields: the models.
-MODEL_SETTINGS = ("llm", "embeddings")
+# The settings without the models. The models are tracked by ChatboxRAG itself, so they
+# are never part of its stored config or a save file.
+CONFIG_FIELDS = tuple(f.name for f in fields(RAGConfig) if f.name not in MODEL_SETTINGS)
 
 
 def explicit_settings(config: RAGConfig) -> dict[str, Any]:
@@ -290,7 +311,7 @@ def merge_config(config: RAGConfig, changes: Mapping[str, Any]) -> RAGConfig:
     for name in changes:
         if name in CONFIG_FIELDS:
             continue
-        valid = ", ".join(sorted((*CONFIG_FIELDS, *MODEL_SETTINGS)))
+        valid = ", ".join(sorted({*CONFIG_FIELDS, *MODEL_SETTINGS}))
         if name == "model":
             raise ConfigError(
                 "unknown setting 'model': use llm=... to change the chat model "

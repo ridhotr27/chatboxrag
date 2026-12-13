@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 SizeClass = Literal["tiny", "small", "medium", "large"]
+# Two configurations this close (in questions) may differ only by chance.
+NEAR_TIE_QUESTIONS = 2
 
 
 @dataclass(frozen=True)
@@ -352,4 +354,250 @@ class IndexSummary:
             )
         else:
             lines.append("  settings: not included")
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class EvalResult:
+    """The result of one test question from ``ChatboxRAG.evaluate()``.
+
+    Attributes:
+        question: The question.
+        answer: The correct answer you gave; ``None`` when the documents cannot answer it.
+        file: The file the search was limited to, or ``None``.
+        page: The page search had to reach, or ``None``.
+        search_correct: Whether a returned chunk holds the answer (and, with ``page``, a
+            returned chunk is from that page). ``None`` when ``answer`` is ``None``.
+        sources: What search returned, best first. The text comes from the PDF.
+        search_seconds: How long the search took.
+    """
+
+    question: str
+    answer: str | None
+    file: str | None
+    page: int | None
+    search_correct: bool | None
+    sources: list[Source]
+    search_seconds: float
+
+
+@dataclass(frozen=True)
+class EvalReport:
+    """What ``ChatboxRAG.evaluate()`` found. ``print(report)`` shows a summary.
+
+    Attributes:
+        results: One result per question, in the order given.
+        settings: What was tested: ``embeddings``, ``chunking``, ``chunk_size``, ``top_k``.
+        search_seconds_median: Search time per question (median).
+        total_seconds: Time for the whole evaluation.
+        index_seconds: Time to build the current index, when this object built it with
+            ``add()`` or ``reindex()``; ``None`` (not measured) otherwise, for example
+            after ``load()``, ``import_file()`` or ``remove()``.
+        index_pages: Pages in the index that ``index_seconds`` covers, or ``None``.
+    """
+
+    results: list[EvalResult]
+    settings: dict[str, Any]
+    search_seconds_median: float
+    total_seconds: float
+    index_seconds: float | None = None
+    index_pages: int | None = None
+
+    @property
+    def n_questions(self) -> int:
+        """Number of questions."""
+        return len(self.results)
+
+    @property
+    def n_answerable(self) -> int:
+        """Questions with an answer."""
+        return sum(1 for result in self.results if result.answer is not None)
+
+    @property
+    def n_unanswerable(self) -> int:
+        """Questions whose answer is ``None`` ("I don't know" is correct)."""
+        return self.n_questions - self.n_answerable
+
+    @property
+    def search_correct(self) -> int:
+        """Answerable questions where search was correct."""
+        return sum(1 for result in self.results if result.search_correct)
+
+    @property
+    def search_correct_rate(self) -> float | None:
+        """``search_correct / n_answerable``, or ``None`` without answerable questions."""
+        return self.search_correct / self.n_answerable if self.n_answerable else None
+
+    @property
+    def misses(self) -> list[EvalResult]:
+        """Answerable questions where search was not correct, in the order given."""
+        return [result for result in self.results if result.search_correct is False]
+
+    def __str__(self) -> str:
+        """Readable summary: counts, search correct, times and the missed questions."""
+        settings = self.settings
+        lines = [
+            f"{self.n_questions} questions: {self.n_answerable} answerable, "
+            f'{self.n_unanswerable} should be "I don\'t know"',
+            f"Settings: {_show(str(settings.get('embeddings')), 80)}, "
+            f"{settings.get('chunking')} {settings.get('chunk_size')}, "
+            f"top_k {settings.get('top_k')}",
+            "",
+        ]
+        rate = self.search_correct_rate
+        lines.append(
+            "  search correct   "
+            + (
+                f"{rate:.0%} ({self.search_correct}/{self.n_answerable})"
+                if rate is not None
+                else "- (no answerable questions)"
+            )
+        )
+        if self.index_seconds is not None and self.index_pages:
+            lines.append(
+                f"  index time       {_seconds(self.index_seconds)} "
+                f"({self.index_seconds / self.index_pages:.2f} s per page, "
+                f"{self.index_pages} pages)"
+            )
+        else:
+            lines.append("  index time       not measured (index not built by this object)")
+        lines.append(f"  search time      {self.search_seconds_median:.2f} s per question (median)")
+        lines.append(f"  total time       {_seconds(self.total_seconds)}")
+        if self.n_answerable:
+            lines += [
+                "",
+                f"{self.n_answerable} answerable questions: each one is "
+                f"{1 / self.n_answerable:.0%} of the score.",
+            ]
+        if self.misses:
+            lines += ["", f"Missed ({len(self.misses)}):"]
+            for miss in self.misses:
+                lines.append(
+                    f"  {_show(miss.question, 120)!r}  expected {_show(miss.answer or '', 80)!r}"
+                )
+                if not miss.sources:
+                    lines.append("    search returned nothing")
+                for number, source in enumerate(miss.sources[:3]):
+                    label = "    search returned: " if number == 0 else " " * 21
+                    lines.append(
+                        f"{label}{_show(source.file, 60)} p.{source.page} "
+                        f"{_show(' '.join(source.text.split()), 70)!r}"
+                    )
+                if len(miss.sources) > 3:
+                    lines.append(" " * 21 + f"... {len(miss.sources) - 3} more in report.misses")
+        return "\n".join(lines)
+
+
+def _seconds(value: float) -> str:
+    """``2.4 s``, ``3.5 min`` or ``1.2 h``."""
+    if value < 60:
+        return f"{value:.1f} s"
+    if value < 3600:
+        return f"{value / 60:.1f} min"
+    return f"{value / 3600:.1f} h"
+
+
+@dataclass(frozen=True)
+class CompareReport:
+    """What ``ChatboxRAG.compare()`` found. ``print(result)`` shows the table.
+
+    Attributes:
+        labels: A short name per config, from the settings it sets, in the order given.
+        reports: One ``EvalReport`` per config, in the order given. Each has its own
+            index time (configs that share an index show the same time).
+        settings: The settings each config sets, as ``reindex(**...)`` takes them.
+        shared_with: Per config, the position of an earlier config whose index it
+            reused, or ``None`` when its index was built for it.
+        best_index: Position of the best config (most "search correct", then the
+            faster index), or ``None`` without answerable questions.
+        total_seconds: Time for the whole comparison.
+    """
+
+    labels: list[str]
+    reports: list[EvalReport]
+    settings: list[dict[str, Any]]
+    shared_with: list[int | None]
+    best_index: int | None
+    total_seconds: float
+
+    @property
+    def best(self) -> dict[str, Any]:
+        """The best config's settings, for ``rag.reindex(**result.best)``; ``{}`` if none."""
+        return {} if self.best_index is None else dict(self.settings[self.best_index])
+
+    @property
+    def best_label(self) -> str | None:
+        """The best config's label, or ``None``."""
+        return None if self.best_index is None else self.labels[self.best_index]
+
+    def __str__(self) -> str:
+        """Readable table, best first, with the near-tie note and the best config's misses."""
+        first = self.reports[0]
+        lines = [
+            f"{len(self.labels)} configurations, {first.n_questions} questions: "
+            f'{first.n_answerable} answerable, {first.n_unanswerable} should be "I don\'t know"',
+            "",
+        ]
+        width = max(len("configuration"), *(len(_show(label, 60)) for label in self.labels))
+        order = sorted(
+            range(len(self.reports)),
+            key=lambda n: (n != self.best_index, -self.reports[n].search_correct, n),
+        )
+        rows = []
+        for number in order:
+            report = self.reports[number]
+            rate = report.search_correct_rate
+            correct = (
+                "-"
+                if rate is None
+                else f"{rate:.0%} ({report.search_correct}/{report.n_answerable})"
+            )
+            shared = self.shared_with[number]
+            if shared is not None:
+                index = f"same index as {_show(self.labels[shared], 30)}"
+            elif report.index_seconds is not None and report.index_pages:
+                index = (
+                    f"{_seconds(report.index_seconds)} "
+                    f"({report.index_seconds / report.index_pages:.2f} s/page)"
+                )
+            else:
+                index = "-"
+            rows.append((_show(self.labels[number], 60), correct, index, report))
+        index_width = max(len("index time"), *(len(row[2]) for row in rows))
+        lines.append(
+            f"  {'configuration':<{width}}  {'search correct':<14}  "
+            f"{'index time':<{index_width}}  search /q"
+        )
+        for label, correct, index, report in rows:
+            lines.append(
+                f"  {label:<{width}}  {correct:<14}  {index:<{index_width}}  "
+                f"{report.search_seconds_median:.2f} s"
+            )
+        lines.append("")
+        if self.best_index is None:
+            lines.append("No answerable questions, so there is no best configuration.")
+        else:
+            best = self.reports[self.best_index]
+            lines.append(f"Best: {_show(self.labels[self.best_index], 60)}.")
+            if len(self.reports) > 1:
+                runner = max(
+                    (n for n in range(len(self.reports)) if n != self.best_index),
+                    key=lambda n: (self.reports[n].search_correct, -n),
+                )
+                name = _show(self.labels[runner], 60)
+                gap = best.search_correct - self.reports[runner].search_correct
+                if gap == 0:
+                    lines.append(f"Tied with {name} on search correct.")
+                elif gap <= NEAR_TIE_QUESTIONS:
+                    word = "question" if gap == 1 else "questions"
+                    lines.append(f"The gap to {name} is {gap} {word}, which may be chance.")
+            lines.append("Apply it with: rag.reindex(**result.best)")
+            if best.n_answerable:
+                lines.append(
+                    f"Each answerable question is {1 / best.n_answerable:.0%} of the score."
+                )
+        lines.append(f"Total test time: {_seconds(self.total_seconds)}.")
+        if self.best_index is not None and self.reports[self.best_index].misses:
+            text = str(self.reports[self.best_index])
+            lines += ["", "Best configuration:", text[text.index("Missed (") :]]
         return "\n".join(lines)
