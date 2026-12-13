@@ -3,7 +3,7 @@
 All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-12-13
 
 First release. Alpha: the API may change in 0.1.x.
 
@@ -45,6 +45,10 @@ First release. Alpha: the API may change in 0.1.x.
   no longer return empty answers. An empty answer now gives a warning.
 - `qwen3-embedding` gets the query instruction its model card asks for. Existing indexes need no
   `reindex()`: only questions change.
+- Search could return wrong results without an error, and `save()` / `export()` could fail with
+  "Error finding id", after many indexes in one process (for example many `reindex()` or
+  `compare()` calls). Chroma 1.5 dropped in-memory indexes from a too-small cache; ChatboxRAG now
+  makes that cache large enough, and warns if it cannot.
 
 ### Known limitations
 

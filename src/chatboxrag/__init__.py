@@ -39,7 +39,7 @@ from chatboxrag.types import (
     Source,
 )
 
-__version__ = "0.1.0rc1"
+__version__ = "0.1.0"
 
 __all__ = [
     "AddResult",

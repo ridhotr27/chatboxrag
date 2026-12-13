@@ -544,6 +544,7 @@ Saved folders and `.rag` files can carry prompt rules and settings, which change
 - **No OCR.** Scanned PDFs without a text layer cannot be read, and pages without text are skipped.
 - **No chat history.** Each question is answered on its own.
 - **Answer quality depends on the model.** The default one is only for trying it out.
+- **Many indexes in one process.** Chroma 1.5 can lose an in-memory index when a process creates many of them (for example many `reindex()` or `compare()` calls): search then returns wrong results without an error. ChatboxRAG works around this by enlarging Chroma's index cache. If it cannot (a newer Chroma, or your program used Chroma's in-memory client before ChatboxRAG), it warns: then use one `ChatboxRAG` object and restart the process now and then. Please [report](https://github.com/ridhotr27/chatboxrag/issues) wrong search results.
 - **`evaluate()` and `compare()` give rough numbers.** The answer check is approximate and search correct looks for the answer's words; see [Limits of the evaluation](#limits-of-the-evaluation).
 
 ## Troubleshooting

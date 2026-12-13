@@ -4,7 +4,10 @@ This is the only module that talks to Chroma. It stores and searches vectors tha
 the caller has already computed; it never embeds text itself.
 """
 
+import logging
+import threading
 import uuid
+import warnings
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -12,12 +15,86 @@ from typing import Any, Literal, Protocol, cast
 
 import chromadb
 import numpy as np
+from chromadb.api import ClientAPI
 from chromadb.api.types import Where
 from chromadb.config import Settings
 
 from chatboxrag.chunking import Chunk, ParentRecord
 from chatboxrag.errors import ConfigError
 from chatboxrag.loaders import LoadedPDF
+
+logger = logging.getLogger(__name__)
+
+# Chroma keeps every in-memory index of a process in one cache sized from the open-file
+# limit (about 100 on Windows, 50 on macOS). It can drop an index long before it is full,
+# and a dropped in-memory index cannot be reloaded: search then returns wrong results
+# without an error, and reading its vectors fails with "Error finding id". Seen with
+# chromadb 1.5.9 after about 40 to 60 indexes in one process (reindex() and compare()
+# create temporary ones). Nothing in memory should ever be dropped, so the cache is made
+# far larger than any process needs; deleted indexes are still freed.
+HNSW_CACHE_ENTRIES = 1_000_000
+
+_client_lock = threading.Lock()
+_client: ClientAPI | None = None
+
+
+def memory_client() -> ClientAPI:
+    """The process-wide in-memory Chroma client, with the large index cache."""
+    global _client
+    with _client_lock:
+        if _client is None:
+            settings = Settings(anonymized_telemetry=False, is_persistent=False)
+            _start_memory_system(settings)
+            _client = chromadb.EphemeralClient(settings=settings)
+        return _client
+
+
+def _start_memory_system(settings: Settings) -> None:
+    """Start Chroma's in-memory system with ``HNSW_CACHE_ENTRIES``, before any client.
+
+    Chroma has no public setting for the cache, so this uses internals of chromadb 1.5
+    (``System``, ``SharedSystemClient``, ``RustBindingsAPI.hnsw_cache_size``). If they
+    change, or another part of the program started the in-memory system first, it warns
+    and Chroma keeps its own cache size.
+    """
+    try:
+        from chromadb.api import ServerAPI
+        from chromadb.api.rust import RustBindingsAPI
+        from chromadb.api.shared_system_client import SharedSystemClient
+        from chromadb.config import System
+        from chromadb.telemetry.product import ProductTelemetryClient
+
+        identifier = SharedSystemClient._get_identifier_from_settings(settings)
+        running = SharedSystemClient._identifier_to_system.get(identifier)
+        if running is not None:
+            api = running.instance(ServerAPI)  # type: ignore[type-abstract]
+            if getattr(api, "hnsw_cache_size", 0) < HNSW_CACHE_ENTRIES:
+                _warn_small_cache("Chroma's in-memory system was started before ChatboxRAG")
+            return
+        system = System(settings)
+        # Chroma's own code passes these abstract classes the same way.
+        system.instance(ProductTelemetryClient)  # type: ignore[type-abstract]
+        api = system.instance(ServerAPI)  # type: ignore[type-abstract]
+        if not isinstance(api, RustBindingsAPI) or not hasattr(api, "hnsw_cache_size"):
+            _warn_small_cache("this chromadb version is not supported for the fix")
+            return
+        api.hnsw_cache_size = HNSW_CACHE_ENTRIES
+        system.start()
+        SharedSystemClient._identifier_to_system[identifier] = system
+    except Exception as error:  # any change inside chromadb: keep its default
+        logger.debug("could not set Chroma's index cache", exc_info=True)
+        _warn_small_cache(f"setting it failed ({type(error).__name__})")
+
+
+def _warn_small_cache(why: str) -> None:
+    """Warn that many indexes in one process may give wrong search results."""
+    warnings.warn(
+        f"ChatboxRAG could not enlarge Chroma's index cache: {why}. With many indexes in "
+        "one process (for example many reindex() or compare() calls), search may return "
+        "wrong results. Use one ChatboxRAG object per process, or restart the process.",
+        RuntimeWarning,
+        stacklevel=4,
+    )
 
 
 @dataclass(frozen=True)
@@ -169,7 +246,7 @@ class ChromaStore:
 
     def __init__(self) -> None:
         """Create an empty in-memory store."""
-        self._client = chromadb.EphemeralClient(settings=Settings(anonymized_telemetry=False))
+        self._client = memory_client()
         # In-memory clients share data within a process, so each store needs its own name.
         self._collection = self._client.create_collection(
             name=f"chatboxrag-{uuid.uuid4().hex}",
