@@ -259,6 +259,42 @@ embedding 3/3 chunks (100%)
 
 `rag.recommend()` is meant to suggest settings for your models and documents. It is still being worked on and its advice has not been verified, so do not rely on it yet.
 
+## Choosing settings
+
+The defaults are tuned for a quick start. We tested a few settings on 59 research papers ([pdfQA](https://huggingface.co/datasets/pdfqa/pdfQA-Benchmark), AI and language-processing papers) with the answer model `qwen2.5:7b`:
+
+These are the five settings with the most correct answers, with the default search for comparison:
+
+| Embedding model, chunking, `top_k` | Search correct | Answer correct | "I don't know" correct | Time per answer | Indexing per page |
+|---|---|---|---|---|---|
+| 1. `qwen3-embedding:4b`, recursive 1200, 12 * | 84% | 45% | 7 of 9 | 25.2 s | 1.08 s |
+| 2. `qwen3-embedding:4b` with query instruction, recursive 800, 8 ** | 71% | 41% | 7 of 9 | 5.6 s | 1.16 s |
+| 3. `bge-m3`, recursive 800, 12 * | 81% | 40% | 6 of 9 | 9.1 s | 0.29 s |
+| 4. `bge-m3`, recursive 800, 8 | 69% | 38% | 6 of 9 | 5.6 s | 0.29 s |
+| 5. `bge-m3`, `parent_child`, 8 | 69% | 31% | 8 of 9 | 5.4 s | 0.60 s |
+| Default: `nomic-embed-text`, recursive 800, 4 | 34% | 24% | 7 of 9 | 1.4 s | 0.11 s |
+
+\* Run with `num_ctx=8192`; the others used the default 4096.
+\*\* ChatboxRAG does not send this instruction itself yet; the test used a custom embeddings object.
+
+- **Search correct:** a retrieved chunk holds the text that proves the answer (58 questions).
+- **Answer correct:** the answer has all the key facts and nothing that contradicts them (the same 58 questions).
+- **"I don't know" correct:** the model says it does not know when the document has no answer (9 questions).
+- **Time per answer:** the middle value, on an AMD RX 6700 XT (12 GB).
+
+We suggest number 4: compared with `qwen3-embedding`, `bge-m3` is a smaller download and indexes much faster, and number 4 answers faster than numbers 1 and 3. Run `ollama pull bge-m3` (1.2 GB) and use:
+
+```python
+from chatboxrag import ChatboxRAG, RAGConfig
+
+rag = ChatboxRAG(llm="ollama:qwen2.5:7b", embeddings="ollama:bge-m3", config=RAGConfig(top_k=8))
+rag.add("report.pdf")
+```
+
+Compared with the default, answers take longer, indexing is about 2.6x slower, and in this test the model guessed more often when the document had no answer. If you want to keep `nomic-embed-text`, `top_k=8` alone raised search correct to 62% and answer correct to 29%.
+
+Each question was searched within its own paper, as with `rag.ask(question, files="report.pdf")`. Searching all 59 papers at once found the right text much less often. This is one small test on one kind of document, so check the settings with your own questions.
+
 ## Choose a model
 
 You can use any chat model that runs in your local Ollama, written as `ollama:<name>`. Cloud models (`-cloud` tags) are refused.
@@ -284,9 +320,21 @@ rag = ChatboxRAG(llm="ollama:qwen2.5:3b")
 | `llama3.2:3b` | 2 GB | A computer without a GPU (slower) |
 | `qwen2.5:3b` | 2 GB | A computer without a GPU (slower) |
 | `qwen2.5:7b` | 4.7 GB | A GPU or a fast computer |
+| `qwen3.5:9b` | 6.6 GB | A GPU; a thinking model, see below |
 | `llama3.1:8b` | 4.9 GB | A GPU or a fast computer |
 
-Only `qwen2:0.5b` has been tested with ChatboxRAG; the others are suggestions. Larger models need more memory.
+`qwen2:0.5b`, `qwen2.5:7b` and `qwen3.5:9b` have been tested with ChatboxRAG; the others are suggestions. Larger models need more memory.
+
+**Thinking models give empty answers.** With `llm="ollama:qwen3.5:9b"`, every answer was empty, because the model used all of `max_tokens` on thinking. Until this is fixed, turn thinking off by passing a LangChain model object:
+
+```python
+from langchain_ollama import ChatOllama
+
+llm = ChatOllama(model="qwen3.5:9b", reasoning=False, temperature=0.0, num_ctx=4096, num_predict=256)
+rag = ChatboxRAG(llm=llm)
+```
+
+With thinking off, `qwen3.5:9b` answered about as well as `qwen2.5:7b` and was slower (6.1 s against 4.0 s per answer, with `top_k=8`).
 
 ### Embedding models
 
@@ -294,11 +342,11 @@ These search your documents. ChatboxRAG knows these:
 
 | Model | Note |
 |---|---|
-| `nomic-embed-text` (default) | The tested one |
-| `bge-m3` | Longer input; worth trying for languages other than English |
+| `nomic-embed-text` (default) | Tested; small (274 MB) and the fastest to index |
+| `bge-m3` | Tested; **recommended for better answers** (1.2 GB, longer input) |
 | `mxbai-embed-large` | Input limit of 512 tokens |
 | `all-minilm` | Very small; input limit of 256 tokens |
-| `qwen3-embedding` | Very long input |
+| `qwen3-embedding` | Tested (`4b`, 2.5 GB); about 10x slower to index than `nomic-embed-text`, and ChatboxRAG does not yet send its query instruction, so search is weaker than it could be |
 
 For a model with a small input limit, you may need a smaller `chunk_size`.
 
