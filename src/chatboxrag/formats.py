@@ -27,8 +27,9 @@ import zipfile
 import zlib
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Any, BinaryIO, Protocol
+from typing import Any, BinaryIO, Protocol, get_args
 
 import numpy as np
 
@@ -36,7 +37,15 @@ import chatboxrag
 from chatboxrag.chunking import Chunk, ParentRecord
 from chatboxrag.errors import IndexFormatError
 from chatboxrag.loaders import LoadedPDF, Page
-from chatboxrag.types import IndexSummary, SavedDocument
+from chatboxrag.types import (
+    IndexSummary,
+    Route,
+    RouteDecision,
+    RouteSource,
+    SavedDocument,
+    Turn,
+    TurnSource,
+)
 
 FORMAT_NAME = "chatboxrag-index"
 FORMAT_VERSION = 2  # what is written
@@ -51,6 +60,8 @@ PARENTS = "parents.jsonl"
 PROMPTS = "prompts.json"
 DATA_MEMBERS = (PAGES, CHUNKS, VECTORS, PARENTS, PROMPTS)
 KNOWN_NAMES = frozenset((FOLDER_META, ZIP_META, *DATA_MEMBERS))
+# Only in a .rag file (format version 2); a save folder has history.sqlite (history.py).
+HISTORY_LINES = "history.jsonl"
 
 _HASH = re.compile(r"[0-9a-f]{64}")
 _BLOCK = 1 << 20
@@ -71,6 +82,7 @@ class Limits:
     max_text_bytes: int = 128 << 20  # 128 MiB: pages, chunks and parents, each
     max_vector_bytes: int = 256 << 20  # 256 MiB
     max_meta_bytes: int = 1 << 20  # manifest and prompts, each
+    max_history_bytes: int = 64 << 20  # 64 MiB
     max_chunks: int = 2_000_000
     max_dimension: int = 8192
     max_line_bytes: int = 4 << 20
@@ -84,14 +96,16 @@ def make_limits(
     max_text_bytes: int | None = None,
     max_vector_bytes: int | None = None,
     max_chunks: int | None = None,
+    max_history_bytes: int | None = None,
 ) -> Limits:
-    """The default limits with any of the four size limits replaced."""
+    """The default limits with any of these size limits replaced."""
     base = Limits()
     values = {
         "max_total_bytes": max_total_bytes,
         "max_text_bytes": max_text_bytes,
         "max_vector_bytes": max_vector_bytes,
         "max_chunks": max_chunks,
+        "max_history_bytes": max_history_bytes,
     }
     for name, value in values.items():
         if value is not None and (
@@ -117,6 +131,7 @@ class IndexData:
     library_version: str = ""
     prompts: dict[str, Any] | None = None
     current: dict[str, Any] | None = None
+    history: list[Turn] | None = None  # .rag files only; None is "not included"
 
 
 class Source(Protocol):
@@ -213,6 +228,9 @@ def encode(data: IndexData, meta_name: str) -> Iterator[tuple[str, bytes]]:
         yield emit(PARENTS, b"".join(_line(p) for p in parents))
     if data.prompts is not None:
         yield emit(PROMPTS, json.dumps(data.prompts, ensure_ascii=True, indent=2).encode("ascii"))
+    in_zip = meta_name == ZIP_META
+    if in_zip and data.history is not None:
+        yield emit(HISTORY_LINES, b"".join(_line(_turn_row(turn)) for turn in data.history))
 
     docs = []
     for doc in sorted(data.documents, key=lambda d: (d.file, d.file_hash)):
@@ -243,7 +261,31 @@ def encode(data: IndexData, meta_name: str) -> Iterator[tuple[str, bytes]]:
     }
     if data.current is not None:
         meta["current"] = data.current
+    if in_zip:
+        meta["includes"]["history"] = data.history is not None
+        if data.history is not None:
+            meta["history"] = {
+                "n_sessions": len({turn.session_id for turn in data.history}),
+                "n_turns": len(data.history),
+            }
     yield meta_name, json.dumps(meta, ensure_ascii=True, indent=2).encode("ascii")
+
+
+def _turn_row(turn: Turn) -> dict[str, Any]:
+    route = turn.route
+    return {
+        "session_id": turn.session_id,
+        "turn": turn.turn,
+        "question": turn.question,
+        "answer": turn.answer,
+        "asked_at": turn.asked_at.isoformat(),
+        "llm": turn.llm,
+        "sources": [{"file": s.file, "page": s.page, "page_end": s.page_end} for s in turn.sources],
+        "route": None
+        if route is None
+        else {"source": route.source, "decided_by": route.decided_by, "reason": route.reason},
+        "sql": turn.sql,
+    }
 
 
 def select_documents(data: IndexData, file_hashes: set[str]) -> IndexData:
@@ -424,6 +466,7 @@ class Meta:
     current: dict[str, Any] | None
     includes: dict[str, bool] | None = None
     sizes: dict[str, int] = field(default_factory=dict)
+    history: tuple[int, int] | None = None  # sessions and turns
 
 
 def read_member(source: Source, name: str, limit: int) -> bytes:
@@ -446,6 +489,8 @@ def _limit_for(name: str, limits: Limits) -> int:
         return limits.max_vector_bytes
     if name in (PROMPTS, FOLDER_META, ZIP_META):
         return limits.max_meta_bytes
+    if name == HISTORY_LINES:
+        return limits.max_history_bytes
     return limits.max_text_bytes
 
 
@@ -458,8 +503,11 @@ def check_container(source: Source, limits: Limits, meta_name: str) -> Meta:
     names = source.names()
     if len(names) != len(set(names)):
         raise IndexFormatError("the file lists the same member name twice.")
+    allowed = KNOWN_NAMES - ({FOLDER_META, ZIP_META} - {meta_name})
+    if meta_name == ZIP_META:
+        allowed |= {HISTORY_LINES}
     for name in names:
-        if name not in KNOWN_NAMES - ({FOLDER_META, ZIP_META} - {meta_name}):
+        if name not in allowed:
             raise IndexFormatError(f"unknown member in the file (name of {len(name)} characters).")
     if meta_name not in names:
         raise IndexFormatError(f"{meta_name} is missing: this is not a saved ChatboxRAG index.")
@@ -478,8 +526,11 @@ def check_container(source: Source, limits: Limits, meta_name: str) -> Meta:
     if meta.includes is not None and meta.includes != {
         "prompts": PROMPTS in declared,
         "settings": meta.current is not None,
+        "history": HISTORY_LINES in declared,
     }:
         raise IndexFormatError(f"{meta_name} says what it includes, but the content differs.")
+    if (HISTORY_LINES in declared) != (meta.history is not None):
+        raise IndexFormatError(f"{meta_name} must give the history counts exactly when it has one.")
     if (PARENTS in declared) != (meta.n_parents > 0):
         raise IndexFormatError(f"{PARENTS} must exist exactly when the index has parents.")
 
@@ -543,7 +594,8 @@ def _parse_meta(raw: dict[str, Any], limits: Limits, where: str) -> Meta:
             f"{where} has format version {version}; this library reads versions "
             f"{' and '.join(map(str, READABLE_VERSIONS))}."
         )
-    _only(raw, _META_KEYS, where)
+    with_history = where == ZIP_META and version >= 2
+    _only(raw, _META_KEYS | ({"history"} if with_history else set()), where)
     library = _need(raw, "library_version", str, where, max_len=100)
     created = _need(raw, "created_at", str, where, max_len=100)
     embedding = _need(raw, "embedding", dict, where)
@@ -596,7 +648,7 @@ def _parse_meta(raw: dict[str, Any], limits: Limits, where: str) -> Meta:
     members: dict[str, tuple[str, int]] = {}
     declared = _need(raw, "members", dict, where)
     for name, entry in declared.items():
-        if name not in DATA_MEMBERS:
+        if name not in DATA_MEMBERS and not (with_history and name == HISTORY_LINES):
             raise IndexFormatError(
                 f"{where} lists an unknown member (name of {len(str(name))} characters)."
             )
@@ -608,6 +660,15 @@ def _parse_meta(raw: dict[str, Any], limits: Limits, where: str) -> Meta:
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise IndexFormatError(f"{spot}: sha256 must be 64 lowercase hex characters.")
         members[name] = (digest, _need(entry, "size", int, spot, lo=0))
+
+    history = None
+    if "history" in raw:
+        counts = _need(raw, "history", dict, where)
+        _only(counts, {"n_sessions", "n_turns"}, f"{where} history")
+        history = (
+            _need(counts, "n_sessions", int, f"{where} history", lo=0, hi=limits.max_chunks),
+            _need(counts, "n_turns", int, f"{where} history", lo=0, hi=limits.max_chunks),
+        )
 
     return Meta(
         format_version=version,
@@ -624,20 +685,23 @@ def _parse_meta(raw: dict[str, Any], limits: Limits, where: str) -> Meta:
         current=_parse_current(
             raw.get("current"), f"{where} current", restricted=where == ZIP_META
         ),
-        includes=_parse_includes(raw.get("includes"), where),
+        includes=_parse_includes(raw.get("includes"), where, with_history),
+        history=history,
     )
 
 
-def _parse_includes(value: Any, where: str) -> dict[str, bool] | None:
+def _parse_includes(value: Any, where: str, with_history: bool) -> dict[str, bool] | None:
     """What the file says it contains besides the documents (checked against reality later)."""
     if value is None:
         return None
     if not isinstance(value, dict):
         raise IndexFormatError(f"{where} includes must be an object.")
-    _only(value, {"prompts", "settings"}, f"{where} includes")
-    return {
+    _only(value, {"prompts", "settings"} | ({"history"} if with_history else set()), where)
+    out = {
         key: bool(_need(value, key, bool, f"{where} includes")) for key in ("prompts", "settings")
     }
+    out["history"] = "history" in value and bool(_need(value, "history", bool, f"{where} includes"))
+    return out
 
 
 def _parse_current(value: Any, where: str, *, restricted: bool) -> dict[str, Any] | None:
@@ -690,6 +754,93 @@ def _parse_prompts(data: bytes) -> dict[str, Any]:
     if template is not None:
         _utf8(template, f"{PROMPTS}: the template")
     return {"rules": list(rules), "template": template}
+
+
+_TURN_KEYS = {
+    "session_id",
+    "turn",
+    "question",
+    "answer",
+    "asked_at",
+    "llm",
+    "sources",
+    "route",
+    "sql",
+}
+
+
+def _parse_history(data: bytes, limits: Limits, counts: tuple[int, int]) -> list[Turn]:
+    """The turns of ``history.jsonl``; every session must be numbered 1, 2, 3, ..."""
+    turns = []
+    last: dict[str, int] = {}
+    for where, row in _jsonl(data, HISTORY_LINES, limits, counts[1], ZIP_META):
+        _only(row, _TURN_KEYS, where)
+        session_id = _need(row, "session_id", str, where, max_len=100)
+        number = _need(row, "turn", int, where, lo=1)
+        if not session_id or number != last.get(session_id, 0) + 1:
+            raise IndexFormatError(f"{where}: the turns of a session must be numbered from 1 on.")
+        last[session_id] = number
+        try:
+            asked_at = datetime.fromisoformat(_need(row, "asked_at", str, where, max_len=100))
+            if asked_at.utcoffset() is None:
+                raise ValueError("no time zone")
+            asked_at.astimezone()  # a time at the very edge of the calendar cannot be converted
+        except (ValueError, OverflowError, OSError):
+            raise IndexFormatError(
+                f"{where}: field 'asked_at' must be a time with a time zone."
+            ) from None
+        sources = []
+        for item in _need(row, "sources", list, where):
+            if not isinstance(item, dict):
+                raise IndexFormatError(f"{where}: a source must be an object.")
+            _only(item, {"file", "page", "page_end"}, f"{where} source")
+            page = _need(item, "page", int, where, lo=1)
+            sources.append(
+                TurnSource(
+                    file=_file_name(_need(item, "file", str, where, max_len=255), where),
+                    page=page,
+                    page_end=_need(item, "page_end", int, where, lo=page),
+                )
+            )
+        turns.append(
+            Turn(
+                session_id=session_id,
+                turn=number,
+                question=_need(row, "question", str, where),
+                answer=_need(row, "answer", str, where),
+                asked_at=asked_at,
+                sources=sources,
+                llm=_need(row, "llm", str, where, max_len=1000),
+                route=None if _is_null(row, "route", where) else _parse_route(row["route"], where),
+                sql=None if _is_null(row, "sql", where) else _need(row, "sql", str, where),
+            )
+        )
+    if len(last) != counts[0]:
+        raise IndexFormatError(
+            f"{HISTORY_LINES} has {len(last)} sessions; {ZIP_META} says {counts[0]}."
+        )
+    return turns
+
+
+def _is_null(row: Mapping[str, Any], key: str, where: str) -> bool:
+    if key not in row:
+        raise IndexFormatError(f"{where}: field {key!r} is missing.")
+    return row[key] is None
+
+
+def _parse_route(value: Any, where: str) -> Route:
+    if not isinstance(value, dict):
+        raise IndexFormatError(f"{where}: field 'route' must be an object.")
+    _only(value, {"source", "decided_by", "reason"}, f"{where} route")
+    source = _need(value, "source", str, where)
+    decided_by = _need(value, "decided_by", str, where)
+    if source not in get_args(RouteSource) or decided_by not in get_args(RouteDecision):
+        raise IndexFormatError(f"{where}: field 'route' has an unknown value.")
+    return Route(
+        source=source,
+        decided_by=decided_by,
+        reason=_need(value, "reason", str, where, max_len=10_000),
+    )
 
 
 def decode(source: Source, limits: Limits, meta_name: str) -> IndexData:
@@ -834,6 +985,12 @@ def _decode(
         _verify(PROMPTS, prompt_data, meta)
         prompts = _parse_prompts(prompt_data)
 
+    history = None
+    if meta.history is not None:
+        history_data = read_member(source, HISTORY_LINES, limits.max_history_bytes)
+        _verify(HISTORY_LINES, history_data, meta)
+        history = _parse_history(history_data, limits, meta.history)
+
     documents = [
         LoadedPDF(
             file=d.file,
@@ -857,6 +1014,7 @@ def _decode(
         library_version=meta.library_version,
         prompts=prompts,
         current=meta.current,
+        history=history,
     )
     return data, meta
 
@@ -920,4 +1078,7 @@ def summarize(
         prompt_template=template,
         has_settings=meta.current is not None,
         settings=meta.current,
+        has_history=meta.history is not None,
+        n_sessions=meta.history[0] if meta.history else 0,
+        n_turns=meta.history[1] if meta.history else 0,
     )

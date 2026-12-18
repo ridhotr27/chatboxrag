@@ -22,10 +22,10 @@ from typing import BinaryIO
 
 from chatboxrag import formats
 from chatboxrag.errors import ConfigError, IndexExistsError, IndexFormatError
-from chatboxrag.formats import FORMAT_NAME, ZIP_META, IndexData, Limits
+from chatboxrag.formats import FORMAT_NAME, HISTORY_LINES, ZIP_META, IndexData, Limits
 from chatboxrag.types import IndexSummary
 
-MAX_ENTRIES = 16  # a valid file has at most 7 members
+MAX_ENTRIES = 20  # a valid file has at most 8 members
 # What a file system without hard links answers to os.link().
 _NO_HARD_LINKS = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS}
 
@@ -150,7 +150,10 @@ def write_rag(target: str | Path, data: IndexData, overwrite: bool = False) -> N
             with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
                 for member, payload in formats.encode(data, ZIP_META):
                     info = zipfile.ZipInfo(member, date_time=(1980, 1, 1, 0, 0, 0))
-                    info.compress_type = zipfile.ZIP_DEFLATED
+                    # A chat that repeats itself can pack better than the ratio limit allows
+                    # (formats.py), and a file we write must be readable: store it unpacked.
+                    stored = member == HISTORY_LINES
+                    info.compress_type = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
                     info.external_attr = (stat.S_IFREG | 0o600) << 16
                     archive.writestr(info, payload, compresslevel=6)
             stream.flush()

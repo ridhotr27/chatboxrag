@@ -14,9 +14,11 @@ import sqlite3
 import stat
 import threading
 import time
+import uuid
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar, get_args
@@ -66,6 +68,15 @@ _T = TypeVar("_T")
 
 class _MovedError(Exception):
     """The save folder is gone or was just replaced: open the file again."""
+
+
+@dataclass(frozen=True)
+class ImportedHistory:
+    """What ``HistoryStore.import_sessions`` did."""
+
+    session_ids: list[str]
+    n_turns: int
+    n_skipped: int
 
 
 class HistoryStore:
@@ -132,15 +143,29 @@ class HistoryStore:
 
         return self._run(work, [])
 
-    def turns(self, session_id: str) -> list[Turn]:
-        """The turns of one session, oldest first."""
+    def turns(self, session_id: str, last: int | None = None) -> list[Turn]:
+        """The turns of one session (or only its ``last`` ones), oldest first."""
 
         def work(db: sqlite3.Connection) -> list[Turn]:
             rows = db.execute(
-                f"SELECT turn, {_COLUMNS} FROM turns WHERE session_id = ? ORDER BY turn",
-                (session_id,),
+                f"SELECT turn, {_COLUMNS} FROM turns WHERE session_id = ? "
+                "ORDER BY turn DESC LIMIT ?",
+                (session_id, -1 if last is None else last),  # -1 is no limit
             )
-            return [self._turn(session_id, row[0], tuple(row[1:])) for row in rows]
+            return [self._turn(session_id, row[0], tuple(row[1:])) for row in rows][::-1]
+
+        return self._run(work, [])
+
+    def all_turns(self) -> list[Turn]:
+        """Every turn, session by session (first started first), numbered from 1 in each."""
+
+        def work(db: sqlite3.Connection) -> list[Turn]:
+            started, turns = self._read_all(db)
+            return [
+                self._turn(session_id, number, row)
+                for session_id in sorted(turns, key=lambda key: (started[key], key))
+                for number, (_, row) in enumerate(turns[session_id], start=1)
+            ]
 
         return self._run(work, [])
 
@@ -172,21 +197,8 @@ class HistoryStore:
         sql: str | None = None,
     ) -> int:
         """Store one turn (and its session, if new) and return its number in the session."""
-        refs = [{"file": s.file, "page": s.page, "page_end": s.page_end} for s in sources]
-        decision = route and {
-            "source": route.source,
-            "decided_by": route.decided_by,
-            "reason": route.reason,
-        }
-        content = (
-            question,
-            answer,
-            _iso(asked_at),
-            llm,
-            json.dumps(refs),
-            None if decision is None else json.dumps(decision),
-            sql,
-        )
+        turn = Turn(session_id, 0, question, answer, asked_at, list(sources), llm, route, sql)
+        content = _content(turn)
 
         def work(db: sqlite3.Connection) -> int:
             _insert_session(db, session_id, _iso(asked_at))
@@ -197,6 +209,33 @@ class HistoryStore:
             return int(last) + 1
 
         return self._run(work, 0, write=True)
+
+    def import_sessions(self, turns: Iterable[Turn]) -> ImportedHistory:
+        """Store turns from a file as new sessions with new ids, all or nothing.
+
+        A session whose turns are all stored here already, in the same order, is skipped.
+        """
+        incoming: dict[str, list[_Content]] = {}
+        for turn in turns:
+            incoming.setdefault(turn.session_id, []).append(_content(turn))
+
+        def work(db: sqlite3.Connection) -> ImportedHistory:
+            stored = [[row for _, row in rows] for rows in self._read_all(db)[1].values()]
+            added, n_turns = [], 0
+            for contents in incoming.values():
+                if any(_contains(session, contents) for session in stored):
+                    continue
+                session_id = uuid.uuid4().hex
+                _insert_session(db, session_id, contents[0][2])  # when it was first asked
+                for number, content in enumerate(contents, start=1):
+                    _insert_turn(db, session_id, number, content)
+                added.append(session_id)
+                n_turns += len(contents)
+            return ImportedHistory(added, n_turns, len(incoming) - len(added))
+
+        if not incoming:
+            return ImportedHistory([], 0, 0)
+        return self._run(work, ImportedHistory([], 0, 0), write=True)
 
     def clear(self, session_id: str | None = None) -> int:
         """Delete one session, or all of them with ``None``. Returns the turns deleted."""
@@ -337,9 +376,8 @@ class HistoryStore:
         The whole-file check runs once per file, the cheap ones every time.
         """
         assert self.path is not None
-        objects = set(db.execute("SELECT type, name, tbl_name, sql FROM sqlite_master"))
-        application = db.execute("PRAGMA application_id").fetchone()[0]
-        version = db.execute("PRAGMA user_version").fetchone()[0]
+        # Read together: another program may be creating the tables at this moment.
+        objects, application, version = _transaction(db, _read_marks, write=False)
         if not objects and application == 0 and version == 0:
             return False
         if application != APPLICATION_ID:
@@ -447,6 +485,15 @@ def record_stream(answer: AnswerStream, store: Callable[[str], object]) -> Gener
     store("".join(parts))
 
 
+def _read_marks(db: sqlite3.Connection) -> tuple[set[tuple[Any, ...]], int, int]:
+    """What shows whose file this is: the objects in it, the application id and the version."""
+    return (
+        set(db.execute("SELECT type, name, tbl_name, sql FROM sqlite_master")),
+        db.execute("PRAGMA application_id").fetchone()[0],
+        db.execute("PRAGMA user_version").fetchone()[0],
+    )
+
+
 def _create(db: sqlite3.Connection) -> None:
     """Make the tables, unless another program did so first."""
     try:
@@ -491,6 +538,31 @@ def _insert_turn(db: sqlite3.Connection, session_id: str, number: int, content: 
         f"INSERT INTO turns (session_id, turn, {_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (session_id, number, *content),
     )
+
+
+def _content(turn: Turn) -> _Content:
+    """The stored columns of a turn. Equal turns give equal values."""
+    refs = [{"file": s.file, "page": s.page, "page_end": s.page_end} for s in turn.sources]
+    route = turn.route and {
+        "source": turn.route.source,
+        "decided_by": turn.route.decided_by,
+        "reason": turn.route.reason,
+    }
+    return (
+        turn.question,
+        turn.answer,
+        _iso(turn.asked_at),
+        turn.llm,
+        json.dumps(refs),
+        None if route is None else json.dumps(route),
+        turn.sql,
+    )
+
+
+def _contains(session: list[_Content], contents: list[_Content]) -> bool:
+    """Whether ``session`` has all of ``contents``, in this order."""
+    rest = iter(session)
+    return all(content in rest for content in contents)
 
 
 def _identity(path: Path) -> tuple[int, int]:

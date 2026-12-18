@@ -1,10 +1,11 @@
-"""LangGraph query flow: retrieve, route, generate, no_answer.
+"""LangGraph query flow: rewrite (follow-ups only), retrieve, route, generate, no_answer.
 
 The models are passed in through the LangChain interfaces, so this module knows
 nothing about Ollama. Run the graph only through ``answer_question`` or
 ``stream_answer``, which keep LangSmith tracing off.
 """
 
+import logging
 import warnings
 from collections.abc import Generator, Sequence
 from typing import Any, Literal, TypedDict, cast
@@ -15,11 +16,19 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langsmith import tracing_context
 
-from chatboxrag.prompts import build_prompt
+from chatboxrag.errors import ModelNotInstalledError, OllamaUnreachableError
+from chatboxrag.prompts import (
+    NO_ANSWER_TEXT,
+    build_prompt,
+    check_rewrite,
+    fallback_search,
+    rewrite_prompt,
+)
 from chatboxrag.store import SearchHit, VectorStore
 from chatboxrag.types import Answer, AnswerStream, Source
 
-NO_ANSWER_TEXT = "I don't know based on the document."
+logger = logging.getLogger(__name__)
+
 # Upper limit on children searched per question with parent_child.
 MAX_CANDIDATES = 100
 
@@ -29,6 +38,8 @@ class _State(TypedDict):
     files: list[str] | None
     rules: list[str]
     template: str | None
+    history: list[tuple[str, str]]
+    search_question: str | None
     sources: list[Source]
     answer: Answer
 
@@ -123,6 +134,7 @@ def build_graph(
     *,
     top_k: int = 4,
     min_score: float | None = None,
+    rewrite_followups: bool = True,
 ) -> QueryGraph:
     """Build the query graph for one set of models and settings.
 
@@ -132,13 +144,34 @@ def build_graph(
         llm: Chat model that writes the answer.
         top_k: Number of chunks to retrieve.
         min_score: If set and the best score is below it, the model is not called.
+        rewrite_followups: Let the model rewrite a question that has earlier turns.
 
-    The prompt rules and template come with each question, in the graph state.
+    The prompt rules, the template and the earlier turns come with each question, in the
+    graph state.
     """
 
+    def start(state: _State) -> Literal["rewrite", "retrieve"]:
+        return "rewrite" if state["history"] else "retrieve"
+
+    def rewrite(state: _State) -> dict[str, str]:
+        question, history = state["question"], state["history"]
+        text = None
+        if rewrite_followups:
+            try:
+                reply = llm.invoke(rewrite_prompt(question, history))
+                text = check_rewrite(str(reply.text), question)
+            except (OllamaUnreachableError, ModelNotInstalledError):
+                raise  # the answer would fail in the same way
+            except Exception as error:  # noqa: BLE001  # a ready model object can raise anything
+                logger.info("rewriting the question failed (%s)", type(error).__name__)
+            if text is None:
+                logger.info("no usable rewrite: searching for the previous question plus this one")
+        return {"search_question": text or fallback_search(question, history)}
+
     def retrieve(state: _State) -> dict[str, list[Source]]:
+        question = state["search_question"] or state["question"]
         sources = select_sources(
-            store, embeddings, state["question"], k=top_k, files=state["files"], min_score=min_score
+            store, embeddings, question, k=top_k, files=state["files"], min_score=min_score
         )
         return {"sources": sources}
 
@@ -147,21 +180,25 @@ def build_graph(
 
     def generate(state: _State) -> dict[str, Answer]:
         sources = state["sources"]
-        prompt = build_prompt(state["question"], sources, state["rules"], state["template"])
+        prompt = build_prompt(
+            state["question"], sources, state["rules"], state["template"], state["history"]
+        )
         reply = llm.invoke(prompt)
         text = str(reply.text).strip()
         if not text:
             warn_empty_answer()
-        return {"answer": Answer(text=text, sources=sources)}
+        return {"answer": Answer(text, sources, search_question=state["search_question"])}
 
     def no_answer(state: _State) -> dict[str, Answer]:
-        return {"answer": Answer(text=NO_ANSWER_TEXT, sources=[])}
+        return {"answer": Answer(NO_ANSWER_TEXT, [], search_question=state["search_question"])}
 
     builder = StateGraph(_State)
+    builder.add_node("rewrite", rewrite)
     builder.add_node("retrieve", retrieve)
     builder.add_node("generate", generate)
     builder.add_node("no_answer", no_answer)
-    builder.add_edge(START, "retrieve")
+    builder.add_conditional_edges(START, start)
+    builder.add_edge("rewrite", "retrieve")
     builder.add_conditional_edges("retrieve", route)
     builder.add_edge("generate", END)
     builder.add_edge("no_answer", END)
@@ -175,6 +212,7 @@ def answer_question(
     *,
     rules: Sequence[str] = (),
     template: str | None = None,
+    history: Sequence[tuple[str, str]] = (),
 ) -> Answer:
     """Run the graph for one question, with LangSmith tracing disabled.
 
@@ -184,10 +222,11 @@ def answer_question(
         files: Only search these file names; ``None`` searches everything.
         rules: Validated prompt rules, in order.
         template: A checked custom template; ``None`` uses the built-in prompt.
+        history: Earlier questions and answers, oldest first (``prompts.history_pairs``).
     """
     # Applies to this call only; the user's environment and own tracing are untouched.
     with tracing_context(enabled=False):
-        result = graph.invoke(_initial_state(question, files, rules, template))
+        result = graph.invoke(_initial_state(question, files, rules, template, history))
     answer: Answer = result["answer"]
     return answer
 
@@ -199,32 +238,45 @@ def stream_answer(
     *,
     rules: Sequence[str] = (),
     template: str | None = None,
+    history: Sequence[tuple[str, str]] = (),
 ) -> AnswerStream:
     """Like ``answer_question``, but return the answer text piece by piece.
 
-    Retrieval happens during this call, so its errors are raised here and the
-    sources are known immediately. The model runs while the stream is iterated.
+    The rewrite and retrieval happen during this call, so their errors are raised here and
+    the sources are known immediately. The model runs while the stream is iterated.
     """
     events = cast(
         "Generator[tuple[str, Any]]",
         graph.stream(
-            _initial_state(question, files, rules, template), stream_mode=["messages", "updates"]
+            _initial_state(question, files, rules, template, history),
+            stream_mode=["messages", "updates"],
         ),
     )
     with tracing_context(enabled=False):
-        # The first event is always the update from the retrieve node.
-        _, update = next(events)
-    return AnswerStream(update["retrieve"]["sources"], _text_pieces(events))
+        # Events of the rewrite node come first (its text is not for the user).
+        search_question = None
+        mode, update = next(events)
+        while mode != "updates" or "retrieve" not in update:
+            if mode == "updates" and "rewrite" in update:
+                search_question = update["rewrite"]["search_question"]
+            mode, update = next(events)
+    return AnswerStream(update["retrieve"]["sources"], _text_pieces(events), search_question)
 
 
 def _initial_state(
-    question: str, files: Sequence[str] | None, rules: Sequence[str], template: str | None
+    question: str,
+    files: Sequence[str] | None,
+    rules: Sequence[str],
+    template: str | None,
+    history: Sequence[tuple[str, str]],
 ) -> _State:
     return {
         "question": question,
         "files": None if files is None else list(files),
         "rules": list(rules),
         "template": template,
+        "history": list(history),
+        "search_question": None,
         "sources": [],
         "answer": Answer(text="", sources=[]),
     }

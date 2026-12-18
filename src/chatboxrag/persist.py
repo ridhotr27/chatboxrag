@@ -219,6 +219,7 @@ def inspect_index(
     max_text_bytes: int | None = None,
     max_vector_bytes: int | None = None,
     max_chunks: int | None = None,
+    max_history_bytes: int | None = None,
 ) -> IndexSummary:
     """Report what a saved index contains, without loading it into an index.
 
@@ -234,6 +235,7 @@ def inspect_index(
         max_text_bytes: Replaces the limit on each of pages, chunks and parents.
         max_vector_bytes: Replaces the limit on the vectors file.
         max_chunks: Replaces the limit on the number of chunks.
+        max_history_bytes: Replaces the limit on the chat history in a ``.rag`` file.
 
     Returns:
         An ``IndexSummary``; ``print()`` it for readable text.
@@ -242,7 +244,9 @@ def inspect_index(
         IndexFormatError: Not a saved index, damaged, edited, over a limit or not understood.
         HistoryError: The chat history in the folder is damaged or not understood.
     """
-    limits = formats.make_limits(max_total_bytes, max_text_bytes, max_vector_bytes, max_chunks)
+    limits = formats.make_limits(
+        max_total_bytes, max_text_bytes, max_vector_bytes, max_chunks, max_history_bytes
+    )
     if Path(path).is_file():
         return inspect_rag(path, limits)
     return inspect_folder(path, limits)

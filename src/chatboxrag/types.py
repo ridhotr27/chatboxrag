@@ -52,11 +52,15 @@ class Answer:
             was not called. They are not proof that the reply is correct.
         session_id: The conversation this turn was stored in; ``None`` when it was not
             stored (history is off, or storing failed).
+        search_question: For a follow-up question, the text that was searched instead of the
+            question: the model's rewrite, or the previous question plus this one. ``None``
+            when the question itself was searched.
     """
 
     text: str
     sources: list[Source]
     session_id: str | None = None
+    search_question: str | None = None
 
 
 @dataclass(frozen=True)
@@ -160,11 +164,18 @@ class AnswerStream:
     Attributes:
         sources: The chunks given to the model, best first. Known before the first
             piece of text; empty when the model is not called.
+        search_question: The text searched for a follow-up question, as in ``Answer``.
     """
 
-    def __init__(self, sources: Sequence[Source], pieces: Generator[str]) -> None:
+    def __init__(
+        self,
+        sources: Sequence[Source],
+        pieces: Generator[str],
+        search_question: str | None = None,
+    ) -> None:
         """Wrap the pieces of a running answer."""
         self.sources = list(sources)
+        self.search_question = search_question
         self._pieces = pieces
         self._used = False
 

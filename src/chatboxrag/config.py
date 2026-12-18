@@ -27,7 +27,10 @@ from chatboxrag.recommend import (
     CHUNK_SIZE,
     GROUP_SIZE,
     HISTORY,
+    HISTORY_QUESTION_CHARS,
+    HISTORY_TURNS,
     KEEP_ALIVE,
+    MAX_HISTORY_TURNS,
     MAX_TOKENS,
     METHOD_DEFAULTS,
     NUM_CTX,
@@ -35,6 +38,7 @@ from chatboxrag.recommend import (
     OVERLAP_SENTENCES,
     PARENT_CHUNKING,
     PROMPT_OVERHEAD,
+    REWRITE_FOLLOWUPS,
     TEMPERATURE,
     TOP_K,
 )
@@ -78,6 +82,10 @@ class RAGConfig:
         embeddings: Embedding model name, ``ollama:<model>``; the same as
             ``ChatboxRAG(embeddings=...)``. Used by ``compare()`` to test other models.
         history: Store every question and answer (off by default).
+        history_turns: With ``history``, how many earlier turns the model sees (0 to 20); 0
+            answers every question on its own.
+        rewrite_followups: Let the model rewrite a follow-up question so that search can
+            understand it (one extra call); off searches for the previous question plus this one.
     """
 
     chunk_size: int | None = None
@@ -103,6 +111,8 @@ class RAGConfig:
     llm: str | None = None
     embeddings: str | None = None
     history: bool | None = None
+    history_turns: int | None = None
+    rewrite_followups: bool | None = None
 
     def __post_init__(self) -> None:
         """Reject values that can never work.
@@ -140,8 +150,20 @@ class RAGConfig:
                 f"min_score must be a number from -1 to 1, or None to turn it off; "
                 f"got {self.min_score!r}."
             )
-        if self.history is not None and not isinstance(self.history, bool):
-            raise ConfigError(f"history must be True or False; got {self.history!r}.")
+        for name in ("history", "rewrite_followups"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, bool):
+                raise ConfigError(f"{name} must be True or False; got {value!r}.")
+        turns = self.history_turns
+        if turns is not None and (
+            isinstance(turns, bool)
+            or not isinstance(turns, int)
+            or not 0 <= turns <= MAX_HISTORY_TURNS
+        ):
+            raise ConfigError(
+                f"history_turns must be a whole number from 0 to {MAX_HISTORY_TURNS}; "
+                f"got {turns!r}."
+            )
         if self.llm_size_class is not None and self.llm_size_class not in get_args(SizeClass):
             classes = get_args(SizeClass)
             raise ConfigError(
@@ -244,6 +266,8 @@ class Settings:
     keep_alive: int
     llm_size_class: SizeClass | None
     history: bool
+    history_turns: int
+    rewrite_followups: bool
 
 
 def resolve(config: RAGConfig) -> Settings:
@@ -264,6 +288,10 @@ def resolve(config: RAGConfig) -> Settings:
         llm_size_class=config.llm_size_class,
         prompt_template=config.prompt_template,
         history=HISTORY if config.history is None else config.history,
+        history_turns=HISTORY_TURNS if config.history_turns is None else config.history_turns,
+        rewrite_followups=(
+            REWRITE_FOLLOWUPS if config.rewrite_followups is None else config.rewrite_followups
+        ),
     )
 
 
@@ -271,12 +299,24 @@ def context_budget_problem(settings: Settings) -> str | None:
     """Explain why the retrieved text may not fit ``num_ctx``, or ``None`` if it fits.
 
     Estimate: ``top_k`` chunks of ``chunk_size`` characters at 3 characters per token,
-    against ``num_ctx`` minus the prompt overhead and ``max_tokens``.
+    against ``num_ctx`` minus the prompt overhead and ``max_tokens``. With ``history`` on, each
+    earlier turn counts as a question of the greatest length shown plus ``max_tokens``.
     """
     needed = math.ceil(settings.top_k * settings.chunk_size / BUDGET_CHARS_PER_TOKEN)
     usable = settings.num_ctx - PROMPT_OVERHEAD - settings.max_tokens
+    turns = settings.history_turns if settings.history else 0
+    if turns:
+        question = math.ceil(HISTORY_QUESTION_CHARS / BUDGET_CHARS_PER_TOKEN)
+        needed += turns * (question + settings.max_tokens)
     if needed <= usable:
         return None
+    if turns:
+        return (
+            f"top_k ({settings.top_k}) x chunk_size ({settings.chunk_size}) plus history_turns "
+            f"({turns}) is about {needed} tokens, more than the {usable} left in num_ctx "
+            f"({settings.num_ctx}) after the prompt and max_tokens; lower top_k, chunk_size or "
+            f"history_turns, or raise num_ctx."
+        )
     return (
         f"top_k ({settings.top_k}) x chunk_size ({settings.chunk_size}) is about {needed} "
         f"tokens, more than the {usable} left in num_ctx ({settings.num_ctx}) after the "
@@ -361,6 +401,8 @@ def settings_values(settings: Settings, chunker_name: str) -> dict[str, Any]:
         "seed": settings.seed,
         "keep_alive": settings.keep_alive,
         "history": settings.history,
+        "history_turns": settings.history_turns,
+        "rewrite_followups": settings.rewrite_followups,
     }
 
 
@@ -432,7 +474,7 @@ _GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "base_url",
         ),
     ),
-    ("History", ("history",)),
+    ("History", ("history", "history_turns", "rewrite_followups")),
 )
 
 

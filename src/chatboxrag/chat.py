@@ -67,7 +67,7 @@ from chatboxrag.graph import (
     select_sources,
     stream_answer,
 )
-from chatboxrag.history import HISTORY_FILE, HistoryStore, record_stream
+from chatboxrag.history import HISTORY_FILE, HistoryStore, ImportedHistory, record_stream
 from chatboxrag.ingest import (
     Progress,
     StderrCompareProgress,
@@ -97,6 +97,8 @@ from chatboxrag.persist import read_folder, write_folder
 from chatboxrag.prompts import (
     build_prompt,
     check_template,
+    fallback_search,
+    history_pairs,
     normalize_rules,
     preset_rules,
     validate_rule,
@@ -395,33 +397,44 @@ class ChatboxRAG:
         prompts: str | Sequence[str] | None = None,
         *,
         session_id: str | None = None,
+        use_history: bool | None = None,
     ) -> Answer:
         """Answer a question from the indexed documents.
 
-        With ``history=True`` the question and answer are stored. If storing fails, the answer
-        is still returned, with a warning.
+        With ``history=True`` the question and answer are stored, and the model sees the last
+        ``history_turns`` turns of the conversation. A follow-up question is first rewritten so
+        that search can understand it (``rewrite_followups``); ``Answer.search_question`` is the
+        text that was searched. If the history cannot be read or written, the question is still
+        answered, with a warning.
 
         Args:
-            question: The question. The model does not see earlier questions.
+            question: The question.
             files: Only use these file names.
             prompts: Extra rules for this call only, added after the stored rules.
             session_id: Store the turn in this conversation (ids are in ``sessions()``);
                 ``None`` uses the current one. It does not change which one is current.
+            use_history: ``False`` answers this question on its own (it is still stored);
+                ``None`` follows the settings.
 
         Raises:
-            ConfigError: A rule in ``prompts`` is invalid, or ``session_id`` is unknown.
-            HistoryError: The history could not be read to look up ``session_id``.
+            ConfigError: A rule in ``prompts`` is invalid, ``session_id`` is unknown, or
+                ``session_id`` or ``use_history=True`` is given while history is off.
             ModelNotInstalledError: A model is not installed.
             OllamaUnreachableError: Ollama cannot be reached.
             ModelError: Ollama reported another failure.
         """
         rules = self._call_rules(prompts)
-        self._check_session(session_id)
+        self._check_session(session_id, use_history)
         self._checker.require("embeddings", "llm")
         self._warn_stale(stacklevel=3)
         asked_at = datetime.now(UTC)
         answer = answer_question(
-            self._graph, question, self._file_filter(files), rules=rules, template=self._template
+            self._graph,
+            question,
+            self._file_filter(files),
+            rules=rules,
+            template=self._template,
+            history=self._earlier_turns(session_id, use_history, stacklevel=3),
         )
         if not self._settings.history:
             return answer
@@ -435,20 +448,27 @@ class ChatboxRAG:
         prompts: str | Sequence[str] | None = None,
         *,
         session_id: str | None = None,
+        use_history: bool | None = None,
     ) -> AnswerStream:
         """Like ``ask``, but return the answer text piece by piece.
 
-        Iterate the result for the text; its ``sources`` are available at once.
+        Iterate the result for the text; ``sources`` and ``search_question`` are available at
+        once (a follow-up question is rewritten during this call).
         Errors are the same as for ``ask``; some can occur while iterating. With
         ``history=True`` the turn is stored when the answer has been read to the end.
         """
         rules = self._call_rules(prompts)
-        self._check_session(session_id)
+        self._check_session(session_id, use_history)
         self._checker.require("embeddings", "llm")
         self._warn_stale(stacklevel=3)
         asked_at = datetime.now(UTC)
         answer = stream_answer(
-            self._graph, question, self._file_filter(files), rules=rules, template=self._template
+            self._graph,
+            question,
+            self._file_filter(files),
+            rules=rules,
+            template=self._template,
+            history=self._earlier_turns(session_id, use_history, stacklevel=3),
         )
         if not self._settings.history:
             return answer
@@ -457,7 +477,7 @@ class ChatboxRAG:
             whole = Answer(text=text, sources=answer.sources)
             self._store_turn(question, whole, asked_at, session_id, stacklevel=4)
 
-        return AnswerStream(answer.sources, record_stream(answer, store))
+        return AnswerStream(answer.sources, record_stream(answer, store), answer.search_question)
 
     def new_session(self) -> str:
         """Start a new conversation and make it the current one.
@@ -494,7 +514,7 @@ class ChatboxRAG:
             ConfigError: There is no conversation with that id.
             HistoryError: The history cannot be read.
         """
-        self._check_session(session_id, reading=True)
+        self._check_stored(session_id)
         wanted = session_id or self._session_id
         return [] if wanted is None else self._history.turns(wanted)
 
@@ -516,7 +536,7 @@ class ChatboxRAG:
             if session_id is not None:
                 raise ConfigError("give session_id or all_sessions=True, not both.")
             return self._history.clear()
-        self._check_session(session_id, reading=True)
+        self._check_stored(session_id)
         wanted = session_id or self._session_id
         return 0 if wanted is None else self._history.clear(wanted)
 
@@ -525,30 +545,42 @@ class ChatboxRAG:
         question: str,
         files: str | Sequence[str] | None = None,
         prompts: str | Sequence[str] | None = None,
+        *,
+        session_id: str | None = None,
     ) -> str:
         """Return the exact prompt ``ask`` would send, without calling the model.
 
-        Retrieval runs as for ``ask``, so the embedding model is needed.
+        Retrieval runs as for ``ask``, so the embedding model is needed. A follow-up question
+        is not rewritten, because that needs the model: the search uses the previous question
+        plus this one, so ``ask`` can find other chunks.
+
+        Args:
+            question: The question.
+            files: Only use these file names.
+            prompts: Extra rules for this call only.
+            session_id: Preview a question in this conversation; ``None`` is the current one.
 
         Raises:
-            ConfigError: A rule in ``prompts`` is invalid.
+            ConfigError: A rule in ``prompts`` is invalid, or ``session_id`` is unknown.
             ModelNotInstalledError: The embedding model is not installed.
             OllamaUnreachableError: Ollama cannot be reached.
         """
         rules = self._call_rules(prompts)
+        self._check_session(session_id)
         self._checker.require("embeddings")
         self._warn_stale(stacklevel=3)
+        history = self._earlier_turns(session_id, None, stacklevel=3)
         sources = select_sources(
             self._store,
             self._embeddings,
-            question,
+            fallback_search(question, history) if history else question,
             k=self._settings.top_k,
             files=self._file_filter(files),
             min_score=self._settings.min_score,
         )
         if not sources:
             logger.info("no chunks selected: ask() would answer without calling the model")
-        return build_prompt(question, sources, rules, self._template)
+        return build_prompt(question, sources, rules, self._template, history)
 
     def add_prompt(self, rule: str) -> None:
         """Add a plain-text rule for the model, used from the next question on.
@@ -1111,6 +1143,7 @@ class ChatboxRAG:
         files: str | Sequence[str] | None = None,
         include_prompts: bool = False,
         include_settings: bool = False,
+        include_history: bool = False,
         overwrite: bool = False,
     ) -> None:
         """Write the index (or some of its documents) to one ``.rag`` file (SPEC §12).
@@ -1129,14 +1162,24 @@ class ChatboxRAG:
             include_prompts: Also write the prompt rules and the custom template.
             include_settings: Also write ``top_k``, ``min_score`` and the chunking settings
                 in use (never connection settings).
+            include_history: Also write the chat history: every stored question and answer, in
+                plain text. Not possible together with ``files``.
             overwrite: Replace an existing ``.rag`` file made by ``export()``.
 
         Raises:
-            ConfigError: A name in ``files`` is not indexed, or the path exists and is not
-                a ``.rag`` file.
+            ConfigError: A name in ``files`` is not indexed, ``files`` is combined with
+                ``include_history``, or the path exists and is not a ``.rag`` file.
             IndexExistsError: The path exists and ``overwrite`` is false.
+            HistoryError: The history cannot be read.
         """
+        if include_history and files is not None:
+            raise ConfigError(
+                "include_history=True needs the whole index: earlier answers can quote documents "
+                "that files= leaves out. Export without files=, or without the history."
+            )
         data = self._index_data(prompts=include_prompts, settings=False)
+        if include_history:
+            data.history = self._history.all_turns()
         if include_settings:
             used = set(
                 ignored_settings(self._settings.chunking, self._chunker, CHUNK_SETTING_NAMES)
@@ -1167,10 +1210,12 @@ class ChatboxRAG:
         reembed: bool = False,
         replace: bool = False,
         progress: Progress = None,
+        include_history: bool = False,
         max_total_bytes: int | None = None,
         max_text_bytes: int | None = None,
         max_vector_bytes: int | None = None,
         max_chunks: int | None = None,
+        max_history_bytes: int | None = None,
     ) -> list[AddResult]:
         """Add the documents of a ``.rag`` file to this index (SPEC §12).
 
@@ -1188,10 +1233,14 @@ class ChatboxRAG:
                 version under the same name). Without it, known content is skipped and a
                 different document with the same name raises ``ConfigError``.
             progress: As for ``add()`` (used only with ``reembed``).
+            include_history: Also add the chat history in the file, as new conversations (the
+                current one stays the same). Conversations already stored here are skipped. A
+                warning gives the counts. Needs ``history=True``.
             max_total_bytes: Replaces the limit on the total uncompressed size.
             max_text_bytes: Replaces the limit on each of pages, chunks and parents.
             max_vector_bytes: Replaces the limit on the vectors file.
             max_chunks: Replaces the limit on the number of chunks.
+            max_history_bytes: Replaces the limit on the chat history.
 
         Returns:
             One result per document in the file.
@@ -1199,9 +1248,17 @@ class ChatboxRAG:
         Raises:
             IndexFormatError: The file is damaged, edited, over a limit, hostile or not understood.
             EmbeddingMismatchError: Built with another embedding model and ``reembed`` is false.
-            ConfigError: The index is stale, its chunking differs from the file's, or a name clash.
+            ConfigError: The index is stale, its chunking differs from the file's, a name
+                clash, or ``include_history`` while history is off.
+            HistoryError: The history cannot be written; no document was added.
         """
-        limits = make_limits(max_total_bytes, max_text_bytes, max_vector_bytes, max_chunks)
+        if include_history and not self._settings.history:
+            raise ConfigError(
+                "include_history=True needs history; turn it on with configure(history=True)."
+            )
+        limits = make_limits(
+            max_total_bytes, max_text_bytes, max_vector_bytes, max_chunks, max_history_bytes
+        )
         callback = make_progress(progress)
         data = read_rag(path, limits)
         self._sync_empty_index()
@@ -1283,9 +1340,12 @@ class ChatboxRAG:
         # --- commit: everything above was checked ---------------------------------------
         was_empty = self._store.count() == 0
         added = [d.file_hash for d in todo if d.file_hash not in old_hashes]
+        imported = ImportedHistory([], 0, 0)
         try:
             for doc, chunks, vecs in zip(todo, groups, vectors, strict=True):
                 self._store.add(chunks, vecs, [doc])
+            if include_history and data.history:
+                imported = self._history.import_sessions(data.history)
             for file_hash in drop:
                 self._store.remove(file_hash)
             if was_empty and data.chunks:
@@ -1294,6 +1354,9 @@ class ChatboxRAG:
         except BaseException:
             for file_hash in added:  # a failure part-way: take back what was newly added
                 self._store.remove(file_hash)
+            with contextlib.suppress(HistoryError):
+                for session_id in imported.session_ids:
+                    self._history.clear(session_id)
             raise
         counts = {doc.file_hash: doc.n_chunks for doc in self._store.documents()}
         results = [
@@ -1301,8 +1364,28 @@ class ChatboxRAG:
             for file, file_hash, status, indexed_as in steps
         ]
         self._apply_import_extras(rules, template, config)
+        self._report_import_history(data, include_history, imported)
         self._warn_stale(stacklevel=3)
         return results
+
+    @staticmethod
+    def _report_import_history(
+        data: IndexData, include_history: bool, imported: ImportedHistory
+    ) -> None:
+        """Say what happened to the chat history of an imported file."""
+        if not include_history:
+            if data.history:
+                logger.info("the file has a chat history; include_history=True imports it")
+            return
+        if data.history is None:
+            message = "this file contains no chat history; only its documents were imported."
+        else:
+            message = (
+                f"{len(imported.session_ids)} chat session(s) with {imported.n_turns} turn(s) "
+                f"were imported from this file; {imported.n_skipped} already stored here were "
+                "skipped. Use sessions() to see them and clear_history() to delete them."
+            )
+        warnings.warn(message, UserWarning, stacklevel=3)
 
     def _check_new_vectors(self, vectors: list[list[list[float]]]) -> None:
         """Vectors from the embedding model must all have one size, match the index, be numbers."""
@@ -1592,6 +1675,7 @@ class ChatboxRAG:
             self._llm,
             top_k=self._settings.top_k,
             min_score=self._settings.min_score,
+            rewrite_followups=self._settings.rewrite_followups,
         )
 
     def _stale(self) -> tuple[str, str] | None:
@@ -1765,13 +1849,42 @@ class ChatboxRAG:
         if "prompt_template" in changes and self._template is not None:
             warn_if_large(self._rules, self._template, settings.num_ctx, stacklevel=stacklevel)
 
-    def _check_session(self, session_id: str | None, *, reading: bool = False) -> None:
+    def _check_session(self, session_id: str | None, use_history: bool | None = None) -> None:
+        """Refuse history arguments of a question that cannot work."""
+        if use_history is not None and not isinstance(use_history, bool):
+            raise ConfigError(f"use_history must be True, False or None; got {use_history!r}.")
+        if not self._settings.history and (session_id is not None or use_history):
+            name = "session_id" if session_id is not None else "use_history=True"
+            raise ConfigError(f"{name} needs history; turn it on with configure(history=True).")
+        try:
+            self._check_stored(session_id)
+        except HistoryError as error:
+            # Reading the earlier turns, or storing this one, warns the user about it.
+            logger.warning("the session could not be looked up: %s", error)
+
+    def _earlier_turns(
+        self, session_id: str | None, use_history: bool | None, stacklevel: int
+    ) -> list[tuple[str, str]]:
+        """The earlier questions and answers the model sees. A failure only warns."""
+        settings = self._settings
+        wanted = session_id or self._session_id
+        if not settings.history or use_history is False or not settings.history_turns or not wanted:
+            return []
+        try:
+            turns = self._history.turns(wanted, last=settings.history_turns)
+        except HistoryError as error:
+            logger.warning("the chat history could not be read: %s", error)
+            warnings.warn(
+                f"the question is answered without the earlier conversation: {error}",
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+            return []
+        return history_pairs(turns, settings.max_tokens)
+
+    def _check_stored(self, session_id: str | None) -> None:
         """Refuse an id that is not stored (the current one may not have turns yet)."""
-        if session_id is None:
-            return
-        if not reading and not self._settings.history:
-            raise ConfigError("session_id needs history; turn it on with configure(history=True).")
-        if session_id == self._session_id:
+        if session_id is None or session_id == self._session_id:
             return
         if not isinstance(session_id, str) or not self._history.has_session(session_id):
             raise ConfigError(f"there is no session {session_id!r}; see sessions() for the ids.")

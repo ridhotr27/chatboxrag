@@ -24,7 +24,8 @@ from langchain_core.language_models import BaseChatModel
 
 from chatboxrag.config import RAGConfig
 from chatboxrag.errors import ConfigError, did_you_mean
-from chatboxrag.graph import NO_ANSWER_TEXT, QueryGraph, answer_question, retrieve_sources
+from chatboxrag.graph import QueryGraph, answer_question, retrieve_sources
+from chatboxrag.prompts import is_refusal
 from chatboxrag.store import VectorStore
 from chatboxrag.types import EvalReport, EvalResult, Source
 
@@ -420,38 +421,6 @@ def best_config(reports: Sequence[EvalReport]) -> int | None:
 
 # A short correct answer (up to this many words) found whole in the reply counts as correct.
 AUTO_MATCH_WORDS = 4
-# Phrases that mean the reply says it does not know (looked for in its first sentence).
-_REFUSALS = (
-    "i don't know",
-    "i do not know",
-    "not mentioned",
-    "does not mention",
-    "doesn't mention",
-    "not provided",
-    "does not provide",
-    "doesn't provide",
-    "no information",
-    "not specified",
-    "does not specify",
-    "doesn't specify",
-    "cannot find",
-    "can't find",
-    "could not find",
-    "cannot answer",
-    "can't answer",
-    "cannot be determined",
-    "not stated",
-    "does not state",
-    "doesn't state",
-    "does not contain",
-    "doesn't contain",
-    "not contain",
-    "unable to",
-    "not enough information",
-    "no mention",
-    "not explicitly",  # "does not explicitly state ..."
-)
-_SENTENCE_END = re.compile(r"(?<=[.!?])\s")
 _TAG = re.compile(r"</?\s*(answer|reply)\b", re.IGNORECASE)
 
 JUDGE_PROMPT = """You check whether a reply to a question is correct, given the correct answer.
@@ -490,20 +459,6 @@ class AnswerCheck:
     refused: bool
     decided_by: str
     reason: str = ""
-
-
-def is_refusal(reply: str) -> bool:
-    """Whether a reply says it does not know.
-
-    The package's own sentence matches exactly; other replies match when their first
-    sentence holds a phrase such as "not mentioned" or "I don't know".
-    """
-    text = " ".join(reply.split())
-    if not text or text == NO_ANSWER_TEXT:
-        return True
-    first = _SENTENCE_END.split(text, maxsplit=1)[0]
-    first = unicodedata.normalize("NFKC", first).lower().replace("\u2019", "'")
-    return any(phrase in first for phrase in _REFUSALS)
 
 
 def automatic_match(answer: str, reply: str) -> bool | None:
