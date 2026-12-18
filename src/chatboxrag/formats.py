@@ -39,7 +39,8 @@ from chatboxrag.loaders import LoadedPDF, Page
 from chatboxrag.types import IndexSummary, SavedDocument
 
 FORMAT_NAME = "chatboxrag-index"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2  # what is written
+READABLE_VERSIONS = (1, 2)  # 1 is chatboxrag 0.1
 
 FOLDER_META = "index.json"
 ZIP_META = "manifest.json"
@@ -409,6 +410,7 @@ class DocMeta:
 class Meta:
     """The validated metadata file."""
 
+    format_version: int
     library_version: str
     created_at: str
     model: str
@@ -536,9 +538,10 @@ def _parse_meta(raw: dict[str, Any], limits: Limits, where: str) -> Meta:
     if raw.get("format") != FORMAT_NAME:
         raise IndexFormatError(f"{where} is not a ChatboxRAG index file.")
     version = _need(raw, "format_version", int, where)
-    if version != FORMAT_VERSION:
+    if version not in READABLE_VERSIONS:
         raise IndexFormatError(
-            f"{where} has format version {version}; this library reads version {FORMAT_VERSION}."
+            f"{where} has format version {version}; this library reads versions "
+            f"{' and '.join(map(str, READABLE_VERSIONS))}."
         )
     _only(raw, _META_KEYS, where)
     library = _need(raw, "library_version", str, where, max_len=100)
@@ -607,6 +610,7 @@ def _parse_meta(raw: dict[str, Any], limits: Limits, where: str) -> Meta:
         members[name] = (digest, _need(entry, "size", int, spot, lo=0))
 
     return Meta(
+        format_version=version,
         library_version=library,
         created_at=created,
         model=model,
@@ -896,7 +900,7 @@ def summarize(
     return IndexSummary(
         path=path,
         kind=kind,
-        format_version=FORMAT_VERSION,
+        format_version=meta.format_version,
         library_version=meta.library_version,
         created_at=meta.created_at,
         embedding_model=meta.model,

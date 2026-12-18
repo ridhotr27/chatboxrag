@@ -31,6 +31,7 @@ TEMPERATURE = 0.0
 NUM_CTX = 4096
 MAX_TOKENS = 256
 KEEP_ALIVE = 1800  # seconds
+HISTORY = False  # questions and answers are stored only when the user asks for it
 
 # parent_child (slice 8: 7e measured 2000/400/top_k 2 as clearly worst, 800/300/top_k 4 best)
 PARENT_CHUNK_SIZE = 800  # the parent; children are what is embedded

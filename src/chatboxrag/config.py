@@ -26,6 +26,7 @@ from chatboxrag.recommend import (
     BUDGET_CHARS_PER_TOKEN,
     CHUNK_SIZE,
     GROUP_SIZE,
+    HISTORY,
     KEEP_ALIVE,
     MAX_TOKENS,
     METHOD_DEFAULTS,
@@ -76,6 +77,7 @@ class RAGConfig:
             A ready model object goes to ``ChatboxRAG(llm=...)``, not here.
         embeddings: Embedding model name, ``ollama:<model>``; the same as
             ``ChatboxRAG(embeddings=...)``. Used by ``compare()`` to test other models.
+        history: Store every question and answer (off by default).
     """
 
     chunk_size: int | None = None
@@ -100,6 +102,7 @@ class RAGConfig:
     llm_size_class: SizeClass | None = None
     llm: str | None = None
     embeddings: str | None = None
+    history: bool | None = None
 
     def __post_init__(self) -> None:
         """Reject values that can never work.
@@ -137,6 +140,8 @@ class RAGConfig:
                 f"min_score must be a number from -1 to 1, or None to turn it off; "
                 f"got {self.min_score!r}."
             )
+        if self.history is not None and not isinstance(self.history, bool):
+            raise ConfigError(f"history must be True or False; got {self.history!r}.")
         if self.llm_size_class is not None and self.llm_size_class not in get_args(SizeClass):
             classes = get_args(SizeClass)
             raise ConfigError(
@@ -238,6 +243,7 @@ class Settings:
     prompt_template: str | None
     keep_alive: int
     llm_size_class: SizeClass | None
+    history: bool
 
 
 def resolve(config: RAGConfig) -> Settings:
@@ -257,6 +263,7 @@ def resolve(config: RAGConfig) -> Settings:
         keep_alive=KEEP_ALIVE if config.keep_alive is None else config.keep_alive,
         llm_size_class=config.llm_size_class,
         prompt_template=config.prompt_template,
+        history=HISTORY if config.history is None else config.history,
     )
 
 
@@ -353,6 +360,7 @@ def settings_values(settings: Settings, chunker_name: str) -> dict[str, Any]:
         "max_tokens": settings.max_tokens,
         "seed": settings.seed,
         "keep_alive": settings.keep_alive,
+        "history": settings.history,
     }
 
 
@@ -424,6 +432,7 @@ _GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "base_url",
         ),
     ),
+    ("History", ("history",)),
 )
 
 

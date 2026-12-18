@@ -24,6 +24,13 @@ class EmbeddingMismatchError(ChatboxRAGError):
     """Stored embeddings were made with a different embedding model."""
 
 
+class HistoryError(ChatboxRAGError):
+    """The chat history is damaged, foreign, made by a newer version, or busy.
+
+    The message names the file and the problem, never a question or an answer.
+    """
+
+
 class IndexFormatError(ChatboxRAGError):
     """A saved index folder or ``.rag`` file is damaged, hostile, too big or not understood.
 

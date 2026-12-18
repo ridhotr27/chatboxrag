@@ -3,9 +3,12 @@
 import statistics
 from collections.abc import Generator, Iterator, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Literal
 
 SizeClass = Literal["tiny", "small", "medium", "large"]
+RouteSource = Literal["documents", "table"]
+RouteDecision = Literal["forced", "no_tables", "no_documents", "rules", "llm", "guess"]
 # Two configurations this close (in questions) may differ only by chance.
 NEAR_TIE_QUESTIONS = 2
 
@@ -47,10 +50,88 @@ class Answer:
         text: The model's reply, or the fixed "I don't know" sentence.
         sources: The chunks the model was given, best first. Empty when the model
             was not called. They are not proof that the reply is correct.
+        session_id: The conversation this turn was stored in; ``None`` when it was not
+            stored (history is off, or storing failed).
     """
 
     text: str
     sources: list[Source]
+    session_id: str | None = None
+
+
+@dataclass(frozen=True)
+class Route:
+    """Where an answer came from, and why.
+
+    Attributes:
+        source: ``"documents"`` or ``"table"``.
+        decided_by: What made the choice.
+        reason: One sentence explaining it.
+    """
+
+    source: RouteSource
+    decided_by: RouteDecision
+    reason: str
+
+    @property
+    def guessed(self) -> bool:
+        """Whether nothing could decide, so documents were used as a guess."""
+        return self.decided_by == "guess"
+
+
+@dataclass(frozen=True)
+class TurnSource:
+    """A place in a document that an earlier answer was based on."""
+
+    file: str
+    page: int
+    page_end: int
+
+
+@dataclass(frozen=True)
+class Turn:
+    """One stored question and answer.
+
+    Attributes:
+        session_id: The conversation it belongs to.
+        turn: Its number in the conversation, from 1.
+        question: The question as asked.
+        answer: The answer given.
+        asked_at: When it was asked (UTC).
+        sources: The file and pages of the chunks the model was given.
+        llm: Name of the model that answered.
+        route: Where the answer came from; ``None`` when that was not recorded.
+        sql: The SQL that ran, for an answer from a table.
+    """
+
+    session_id: str
+    turn: int
+    question: str
+    answer: str
+    asked_at: datetime
+    sources: list[TurnSource]
+    llm: str
+    route: Route | None = None
+    sql: str | None = None
+
+
+@dataclass(frozen=True)
+class SessionInfo:
+    """One conversation in the history.
+
+    Attributes:
+        id: Pass it as ``session_id`` to continue the conversation.
+        started_at: When it was started (UTC).
+        last_at: When its last question was asked (UTC).
+        n_turns: Number of stored turns.
+        first_question: The first question, shortened; empty without turns.
+    """
+
+    id: str
+    started_at: datetime
+    last_at: datetime
+    n_turns: int
+    first_question: str
 
 
 @dataclass(frozen=True)
@@ -296,6 +377,9 @@ class IndexSummary:
         prompt_template: The custom template, if included.
         has_settings: Whether settings are included.
         settings: The settings in the file (never a ``base_url``), if included.
+        has_history: Whether the folder holds a chat history.
+        n_sessions: Conversations in it.
+        n_turns: Stored questions in it.
     """
 
     path: str
@@ -317,6 +401,9 @@ class IndexSummary:
     prompt_template: str | None = None
     has_settings: bool = False
     settings: dict[str, Any] | None = None
+    has_history: bool = False
+    n_sessions: int = 0
+    n_turns: int = 0
 
     def __str__(self) -> str:
         """Readable text without any document text."""
@@ -355,6 +442,8 @@ class IndexSummary:
             )
         else:
             lines.append("  settings: not included")
+        if self.has_history:
+            lines.append(f"  chat history: {self.n_sessions} session(s), {self.n_turns} turn(s)")
         return "\n".join(lines)
 
 

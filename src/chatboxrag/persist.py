@@ -2,21 +2,25 @@
 
 A folder holds ``index.json``, ``pages.jsonl``, ``chunks.jsonl``, ``vectors.f32``,
 ``parents.jsonl`` (``parent_child`` only) and ``prompts.json``; the format code is in
-``formats.py``. The files contain document text in plain form: protect the folder like the
-documents. Reading applies the same hostile-file checks as importing a ``.rag`` file.
+``formats.py``. ``history.sqlite`` can be next to them (``history.py``). The files contain
+document text in plain form: protect the folder like the documents. Reading applies the
+same hostile-file checks as importing a ``.rag`` file.
 """
 
 import json
+import logging
 import os
 import shutil
 import stat
 import tempfile
+import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import BinaryIO
 
 from chatboxrag import formats
-from chatboxrag.errors import ConfigError, IndexExistsError, IndexFormatError
+from chatboxrag.errors import ConfigError, HistoryError, IndexExistsError, IndexFormatError
 from chatboxrag.export import inspect_rag
 from chatboxrag.formats import (
     DATA_MEMBERS,
@@ -26,7 +30,10 @@ from chatboxrag.formats import (
     IndexData,
     Limits,
 )
+from chatboxrag.history import HISTORY_FILE, HISTORY_FILES, HistoryStore
 from chatboxrag.types import IndexSummary
+
+logger = logging.getLogger(__name__)
 
 
 class FolderSource:
@@ -77,16 +84,26 @@ def looks_like_save(path: Path) -> bool:
     return isinstance(raw, dict) and raw.get("format") == FORMAT_NAME
 
 
-def write_folder(target: str | Path, data: IndexData, overwrite: bool = False) -> None:
+def write_folder(
+    target: str | Path,
+    data: IndexData,
+    overwrite: bool = False,
+    history: HistoryStore | None = None,
+) -> None:
     """Write a save folder atomically.
 
     Everything is written into a temporary folder next to the target and renamed into place
     at the end, so a failure leaves any existing save untouched and no half-written folder.
 
+    A chat history already in the target is kept. ``history`` is added to it (``None`` adds
+    nothing). No history file is open while folders are moved: ``HistoryStore`` closes its file
+    after every operation, and closing folds ``-wal`` and ``-shm`` back into the file.
+
     Raises:
         IndexExistsError: The target exists and ``overwrite`` is false.
         ConfigError: ``overwrite`` is true but the target is not a folder made by ``save()``
             (such a folder is never replaced).
+        HistoryError: The history in the target, or ``history``, cannot be read.
     """
     target = Path(target)
     exists = os.path.lexists(target)
@@ -98,7 +115,9 @@ def write_folder(target: str | Path, data: IndexData, overwrite: bool = False) -
             "ours), so it will not be replaced. Choose another path."
         )
     if exists:
-        others = sorted(p.name for p in target.iterdir() if p.name not in KNOWN_NAMES)
+        others = sorted(
+            p.name for p in target.iterdir() if p.name not in KNOWN_NAMES | HISTORY_FILES
+        )
         if others:
             raise ConfigError(
                 f"{target} holds {len(others)} other file(s) besides the save "
@@ -111,21 +130,51 @@ def write_folder(target: str | Path, data: IndexData, overwrite: bool = False) -
     try:
         for name, payload in formats.encode(data, FOLDER_META):
             _write_member(tmp / name, payload)
+        kept = exists and os.path.lexists(target / HISTORY_FILE)
+        if kept:
+            HistoryStore(tmp / HISTORY_FILE).merge_from(HistoryStore(target / HISTORY_FILE))
+        if history is not None:
+            # Merging is safe when the target is where this history is already written to.
+            HistoryStore(tmp / HISTORY_FILE).merge_from(history)
         if exists:
             backup = parent / f".chatboxrag-old-{uuid.uuid4().hex}"
-            os.rename(target, backup)
+            _rename(target, backup)
             try:
-                os.rename(tmp, target)
+                _rename(tmp, target)
             except BaseException:
-                os.rename(backup, target)
+                _rename(backup, target)
                 raise
-            shutil.rmtree(backup, ignore_errors=True)
+            if not kept or _add_late_turns(backup, target):
+                shutil.rmtree(backup, ignore_errors=True)
         else:
             os.rename(tmp, target)
         formats.fsync_directory(parent)
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
+
+
+def _rename(source: Path, target: Path) -> None:
+    """Rename a folder. On Windows, wait briefly for another program to close a file in it."""
+    for _ in range(20 if os.name == "nt" else 0):
+        try:
+            os.rename(source, target)
+            return
+        except PermissionError:
+            time.sleep(0.05)
+    os.rename(source, target)
+
+
+def _add_late_turns(old: Path, new: Path) -> bool:
+    """Take over turns another program stored in the old folder while the new one was made."""
+    try:
+        HistoryStore(new / HISTORY_FILE).merge_from(
+            HistoryStore(old / HISTORY_FILE), lock_other=True
+        )
+    except HistoryError as error:
+        logger.warning("the replaced save was kept at %s: %s", old, error)
+        return False
+    return True
 
 
 def _write_member(path: Path, payload: bytes) -> None:
@@ -150,7 +199,17 @@ def inspect_folder(path: str | Path, limits: Limits) -> IndexSummary:
     root = Path(path)
     source = FolderSource(root)
     size = sum(source.size(name) for name in source.names())
-    return formats.summarize(source, limits, FOLDER_META, "folder", size, str(root))
+    summary = formats.summarize(source, limits, FOLDER_META, "folder", size, str(root))
+    if not os.path.lexists(root / HISTORY_FILE):
+        return summary
+    sessions, turns = HistoryStore(root / HISTORY_FILE).counts()
+    return replace(
+        summary,
+        size_bytes=size + (root / HISTORY_FILE).stat().st_size,
+        has_history=True,
+        n_sessions=sessions,
+        n_turns=turns,
+    )
 
 
 def inspect_index(
@@ -181,6 +240,7 @@ def inspect_index(
 
     Raises:
         IndexFormatError: Not a saved index, damaged, edited, over a limit or not understood.
+        HistoryError: The chat history in the folder is damaged or not understood.
     """
     limits = formats.make_limits(max_total_bytes, max_text_bytes, max_vector_bytes, max_chunks)
     if Path(path).is_file():

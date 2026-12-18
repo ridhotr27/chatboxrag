@@ -6,6 +6,7 @@ import math
 import statistics
 import sys
 import time
+import uuid
 import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -40,6 +41,7 @@ from chatboxrag.errors import (
     ChatboxRAGError,
     ConfigError,
     EmbeddingMismatchError,
+    HistoryError,
     ModelError,
     ModelNotInstalledError,
     did_you_mean,
@@ -65,6 +67,7 @@ from chatboxrag.graph import (
     select_sources,
     stream_answer,
 )
+from chatboxrag.history import HISTORY_FILE, HistoryStore, record_stream
 from chatboxrag.ingest import (
     Progress,
     StderrCompareProgress,
@@ -111,8 +114,11 @@ from chatboxrag.types import (
     DocumentSummary,
     EvalReport,
     Recommendation,
+    SessionInfo,
     SizeClass,
     Source,
+    Turn,
+    TurnSource,
 )
 
 logger = logging.getLogger(__name__)
@@ -127,6 +133,13 @@ _SIZE_SETTINGS = ("chunking", "chunk_size", "child_size", "parent_chunking")
 JUDGE_MAX_TOKENS = 80
 # Text sample used to guess the language, in characters.
 _LANGUAGE_SAMPLE = 20_000
+
+
+class _Closed:
+    """Takes the place of the index and history of a closed object."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise ConfigError("this ChatboxRAG was closed with close(); create or load a new one.")
 
 
 def _shorten(text: str, limit: int = 80) -> str:
@@ -252,12 +265,37 @@ class ChatboxRAG:
         self._store.set_chunking_info(chunking_info(self._chunker))
         self._store.set_embedding_model(self._embeddings_label)
         self._graph = self._build_graph()
+        self._history = HistoryStore()
+        self._session_id: str | None = None  # the current conversation, once there is one
         self._rules: list[str] = []
         self._template = self._settings.prompt_template
         if self._template is not None:
             warn_if_large(self._rules, self._template, self._settings.num_ctx)
         self._checker.warn_problems()
         self._check_chunk_size()
+
+    def close(self) -> None:
+        """Release the index and the history. Afterwards the object cannot be used.
+
+        An index or history that was not saved is lost. Safe to call twice. A ``with`` block
+        does this at its end: ``with ChatboxRAG() as rag: ...``.
+        """
+        if isinstance(self._store, _Closed):
+            return
+        closed: Any = _Closed()
+        store, self._store = self._store, closed
+        history, self._history = self._history, closed
+        self._graph = closed
+        history.close()
+        store.close()
+
+    def __enter__(self) -> "ChatboxRAG":
+        """Return the object itself; the ``with`` block closes it."""
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        """Close the object."""
+        self.close()
 
     def check(self) -> CheckResult:
         """Report whether Ollama is reachable and both models are installed."""
@@ -355,44 +393,132 @@ class ChatboxRAG:
         question: str,
         files: str | Sequence[str] | None = None,
         prompts: str | Sequence[str] | None = None,
+        *,
+        session_id: str | None = None,
     ) -> Answer:
         """Answer a question from the indexed documents.
 
+        With ``history=True`` the question and answer are stored. If storing fails, the answer
+        is still returned, with a warning.
+
         Args:
-            question: The question. Each call is independent (no chat history).
+            question: The question. The model does not see earlier questions.
             files: Only use these file names.
             prompts: Extra rules for this call only, added after the stored rules.
+            session_id: Store the turn in this conversation (ids are in ``sessions()``);
+                ``None`` uses the current one. It does not change which one is current.
 
         Raises:
-            ConfigError: A rule in ``prompts`` is invalid.
+            ConfigError: A rule in ``prompts`` is invalid, or ``session_id`` is unknown.
+            HistoryError: The history could not be read to look up ``session_id``.
             ModelNotInstalledError: A model is not installed.
             OllamaUnreachableError: Ollama cannot be reached.
             ModelError: Ollama reported another failure.
         """
         rules = self._call_rules(prompts)
+        self._check_session(session_id)
         self._checker.require("embeddings", "llm")
         self._warn_stale(stacklevel=3)
-        return answer_question(
+        asked_at = datetime.now(UTC)
+        answer = answer_question(
             self._graph, question, self._file_filter(files), rules=rules, template=self._template
         )
+        if not self._settings.history:
+            return answer
+        stored_in = self._store_turn(question, answer, asked_at, session_id, stacklevel=3)
+        return replace(answer, session_id=stored_in)
 
     def stream(
         self,
         question: str,
         files: str | Sequence[str] | None = None,
         prompts: str | Sequence[str] | None = None,
+        *,
+        session_id: str | None = None,
     ) -> AnswerStream:
         """Like ``ask``, but return the answer text piece by piece.
 
         Iterate the result for the text; its ``sources`` are available at once.
-        Errors are the same as for ``ask``; some can occur while iterating.
+        Errors are the same as for ``ask``; some can occur while iterating. With
+        ``history=True`` the turn is stored when the answer has been read to the end.
         """
         rules = self._call_rules(prompts)
+        self._check_session(session_id)
         self._checker.require("embeddings", "llm")
         self._warn_stale(stacklevel=3)
-        return stream_answer(
+        asked_at = datetime.now(UTC)
+        answer = stream_answer(
             self._graph, question, self._file_filter(files), rules=rules, template=self._template
         )
+        if not self._settings.history:
+            return answer
+
+        def store(text: str) -> None:
+            whole = Answer(text=text, sources=answer.sources)
+            self._store_turn(question, whole, asked_at, session_id, stacklevel=4)
+
+        return AnswerStream(answer.sources, record_stream(answer, store))
+
+    def new_session(self) -> str:
+        """Start a new conversation and make it the current one.
+
+        Returns:
+            Its id, for ``session_id`` in ``ask()``, ``history()`` and ``clear_history()``.
+
+        Raises:
+            ConfigError: History is off.
+            HistoryError: The history cannot be written.
+        """
+        if not self._settings.history:
+            raise ConfigError("history is off; turn it on with configure(history=True).")
+        session_id = uuid.uuid4().hex
+        self._history.add_session(session_id)
+        self._session_id = session_id
+        return session_id
+
+    def sessions(self) -> list[SessionInfo]:
+        """The stored conversations, the one used last first.
+
+        Raises:
+            HistoryError: The history cannot be read.
+        """
+        return self._history.sessions()
+
+    def history(self, session_id: str | None = None) -> list[Turn]:
+        """The turns of a conversation, oldest first.
+
+        Args:
+            session_id: An id from ``sessions()``; ``None`` is the current conversation.
+
+        Raises:
+            ConfigError: There is no conversation with that id.
+            HistoryError: The history cannot be read.
+        """
+        self._check_session(session_id, reading=True)
+        wanted = session_id or self._session_id
+        return [] if wanted is None else self._history.turns(wanted)
+
+    def clear_history(self, session_id: str | None = None, *, all_sessions: bool = False) -> int:
+        """Delete a conversation from the history, also from the file of a saved index.
+
+        Args:
+            session_id: An id from ``sessions()``; ``None`` is the current conversation.
+            all_sessions: Delete every conversation instead.
+
+        Returns:
+            How many turns were deleted.
+
+        Raises:
+            ConfigError: There is no conversation with that id, or both arguments are given.
+            HistoryError: The history cannot be written.
+        """
+        if all_sessions:
+            if session_id is not None:
+                raise ConfigError("give session_id or all_sessions=True, not both.")
+            return self._history.clear()
+        self._check_session(session_id, reading=True)
+        wanted = session_id or self._session_id
+        return 0 if wanted is None else self._history.clear(wanted)
 
     def preview_prompt(
         self,
@@ -945,7 +1071,9 @@ class ChatboxRAG:
         )
         return self.document_info()
 
-    def save(self, path: str | Path, *, overwrite: bool = False) -> None:
+    def save(
+        self, path: str | Path, *, overwrite: bool = False, include_history: bool = False
+    ) -> None:
         """Write the index to a folder (SPEC §11); ``ChatboxRAG.load`` reads it back.
 
         The folder holds the document text, the chunks, the vectors, the prompt rules and the
@@ -958,12 +1086,23 @@ class ChatboxRAG:
         Args:
             path: The folder to create.
             overwrite: Replace an existing save. A folder that is not a save is never replaced.
+                A chat history already in the folder is always kept; ``clear_history()``
+                deletes conversations.
+            include_history: Also save the chat history (questions and answers, which can
+                quote the documents). It is added to a history already in the folder, and
+                from then on every turn is written to this folder at once.
 
         Raises:
             IndexExistsError: The path exists and ``overwrite`` is false.
             ConfigError: ``overwrite`` is true but the path is not a save folder.
+            HistoryError: A history to keep or add cannot be read; nothing was changed.
         """
-        write_folder(path, self._index_data(), overwrite)
+        write_folder(
+            path, self._index_data(), overwrite, self._history if include_history else None
+        )
+        if include_history:
+            old, self._history = self._history, HistoryStore(Path(path) / HISTORY_FILE)
+            old.close()
 
     def export(
         self,
@@ -1259,9 +1398,13 @@ class ChatboxRAG:
         and the limits can be raised with the ``max_*`` arguments.
         The saved prompt rules, template and settings are restored WITHOUT a warning (it is
         your own saved index): read a folder you did not write with ``inspect_index()`` first.
+        With ``history=True`` (saved or given here) a new conversation starts, and its turns are
+        written to this folder at once. To continue an old one, pass its id from ``sessions()``
+        to ``ask(..., session_id=...)``.
 
         Raises:
             IndexFormatError: Missing, damaged, edited, over a limit or not understood.
+            HistoryError: History is on and the history file in the folder cannot be used.
             EmbeddingMismatchError: The index was built with a ready-made embeddings object
                 that cannot be recreated and a different model was asked for.
             ConfigError: A saved or overridden setting is invalid, or ``embeddings`` is needed.
@@ -1270,6 +1413,10 @@ class ChatboxRAG:
         chat = cls._from_data(
             read_folder(path, limits), llm, embeddings, base_url, prompts, settings
         )
+        chat._history.close()
+        chat._history = HistoryStore(Path(path) / HISTORY_FILE)
+        if chat._settings.history:
+            chat._history.check()
         chat._warn_stale(stacklevel=3)
         return chat
 
@@ -1617,6 +1764,49 @@ class ChatboxRAG:
             warnings.warn(problem, UserWarning, stacklevel=stacklevel)
         if "prompt_template" in changes and self._template is not None:
             warn_if_large(self._rules, self._template, settings.num_ctx, stacklevel=stacklevel)
+
+    def _check_session(self, session_id: str | None, *, reading: bool = False) -> None:
+        """Refuse an id that is not stored (the current one may not have turns yet)."""
+        if session_id is None:
+            return
+        if not reading and not self._settings.history:
+            raise ConfigError("session_id needs history; turn it on with configure(history=True).")
+        if session_id == self._session_id:
+            return
+        if not isinstance(session_id, str) or not self._history.has_session(session_id):
+            raise ConfigError(f"there is no session {session_id!r}; see sessions() for the ids.")
+
+    def _store_turn(
+        self,
+        question: str,
+        answer: Answer,
+        asked_at: datetime,
+        session_id: str | None,
+        stacklevel: int,
+    ) -> str | None:
+        """Store a finished turn. A failure only warns: the user must not lose the answer."""
+        if session_id is None:
+            self._session_id = self._session_id or uuid.uuid4().hex
+            session_id = self._session_id
+        sources = [TurnSource(s.file, s.page, s.page_end or s.page) for s in answer.sources]
+        try:
+            self._history.add_turn(
+                session_id,
+                question,
+                answer.text,
+                asked_at=asked_at,
+                sources=sources,
+                llm=self._model_label,
+            )
+        except (HistoryError, ConfigError) as error:  # ConfigError: closed while streaming
+            logger.warning("a turn was not stored in the chat history: %s", error)
+            warnings.warn(
+                f"the answer was not stored in the chat history: {error}",
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+            return None
+        return session_id
 
     def _call_rules(self, prompts: str | Sequence[str] | None) -> list[str]:
         """Stored rules plus the rules for one call; the latter are not stored."""
