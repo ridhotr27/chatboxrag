@@ -35,6 +35,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, BinaryIO, ParamSpec, TypeVar
 
+from chatboxrag.catalog import check_meanings
 from chatboxrag.errors import (
     ChatboxRAGError,
     ConfigError,
@@ -47,6 +48,7 @@ from chatboxrag.types import TableInfo
 
 TABLE_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 MAX_NAME = 63
+MAX_SIDECAR_BYTES = 1 << 20
 MAX_TABLES = 100
 MAX_COLUMNS = 1000
 MAX_COLUMN_NAME = 200
@@ -349,9 +351,17 @@ class TableStore:
 
     @_guarded
     def add(
-        self, path: Path, name: str | None, sheet: str | None, max_bytes: int
+        self,
+        path: Path,
+        name: str | None,
+        sheet: str | None,
+        max_bytes: int,
+        description: str = "",
+        meanings: Mapping[str, str] | None = None,
     ) -> tuple[list[TableInfo], list[str]]:
         """Read a file into one or more new tables: all of them or none.
+
+        ``meanings`` explains columns; more of them are read from ``<file stem>.columns.json``.
 
         Returns the new tables and texts the user should be warned with.
         """
@@ -374,6 +384,7 @@ class TableStore:
                 f"{path.name} is {size / 1e6:,.0f} MB: reading it and answering questions "
                 "about it can be slow."
             )
+        sidecar = _read_sidecar(path)
         info = TableInfo(
             name="", file=path.name, sheet=None, file_hash="", n_rows=0, columns=[], size_bytes=size
         )
@@ -391,6 +402,7 @@ class TableStore:
                     else:
                         loaded = _read_workbook(db, path, sheet, info, notes)
                     records = self._name_tables(db, loaded, name, path.stem)
+                    records = _explain(records, description, meanings or {}, sidecar, notes)
             self._records.update({record.info.name: record for record in records})
             # Sheets are read through a text table that was dropped again.
             self._leftovers = not clean or kind in (".xlsx", ".xlsm")
@@ -696,6 +708,58 @@ def _distinct_values(
             values.append(value)
         if values:
             out[name] = values
+    return out
+
+
+# --- descriptions ------------------------------------------------------------------------------
+
+
+def _read_sidecar(path: Path) -> dict[str, str]:
+    """Column meanings from ``<file stem>.columns.json`` next to a table file, if there is one."""
+    file = path.with_name(f"{path.stem}.columns.json")
+    if not file.is_file():
+        return {}
+    if file.stat().st_size > MAX_SIDECAR_BYTES:
+        raise TableError(f"{file.name} is larger than {MAX_SIDECAR_BYTES:,} bytes.")
+    try:
+        return check_meanings(json.loads(file.read_bytes().decode("utf-8-sig")), file.name)
+    except (ValueError, RecursionError):
+        raise TableError(f"{file.name} is not valid JSON in UTF-8.") from None
+    except ConfigError as exc:
+        raise TableError(str(exc)) from None
+
+
+def _explain(
+    records: Sequence[TableRecord],
+    description: str,
+    given: Mapping[str, str],
+    sidecar: Mapping[str, str],
+    notes: list[str],
+) -> list[TableRecord]:
+    """Add the description and the column meanings to every table that has the columns."""
+    columns = list(dict.fromkeys(name for r in records for name, _ in r.info.columns))
+    known = {name.casefold() for name in columns}
+    if unknown := [name for name in given if name.casefold() not in known]:
+        raise ConfigError(
+            f"columns= explains {unknown[0]!r}, but there is no such column."
+            f"{did_you_mean(unknown[0], columns)}"
+        )
+    if unknown := [name for name in sidecar if name.casefold() not in known]:
+        notes.append(
+            f"{records[0].info.file}: its .columns.json explains columns that do not exist: "
+            f"{', '.join(unknown[:10])}{', ...' if len(unknown) > 10 else ''}."
+        )
+    meanings = {
+        name.casefold(): text for source in (sidecar, given) for name, text in source.items()
+    }
+    out = []
+    for record in records:
+        mine = {
+            n: meanings[n.casefold()] for n, _ in record.info.columns if n.casefold() in meanings
+        }
+        out.append(
+            replace(record, info=replace(record.info, description=description, meanings=mine))
+        )
     return out
 
 

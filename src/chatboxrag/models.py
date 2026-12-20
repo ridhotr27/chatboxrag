@@ -472,6 +472,8 @@ class ModelChecker:
         self.url = url
         self._names = {"llm": llm, "embeddings": embeddings}
         self._size_override = size_override
+        # Billions of parameters of the chat model, as the server said at the last check.
+        self.llm_billions: float | None = None
         # Roles not yet confirmed as usable.
         self._unconfirmed = {role for role, name in self._names.items() if name is not None}
 
@@ -481,6 +483,8 @@ class ModelChecker:
         A named model counts as not yet confirmed, so the next call that needs it checks.
         """
         self._names[role] = name
+        if role == "llm":
+            self.llm_billions = None
         if name is None:
             self._unconfirmed.discard(role)
         else:
@@ -510,6 +514,7 @@ class ModelChecker:
             elif self._names[role] is not None:
                 self._unconfirmed.add(role)
         llm, embeddings = statuses["llm"], statuses["embeddings"]
+        self.llm_billions = parse_parameter_size(llm.parameter_size)
         ok = reachable is not False and False not in (llm.installed, embeddings.installed)
         if failure:
             logger.debug("model check failed: %s", failure)

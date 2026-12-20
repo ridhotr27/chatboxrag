@@ -78,7 +78,8 @@ def test_a_turn_is_stored_with_everything(chat: ChatboxRAG) -> None:
     assert before <= turn.asked_at <= datetime.now(UTC) and turn.asked_at.tzinfo is not None
     assert [(s.file, s.page) for s in turn.sources] == [(s.file, s.page) for s in answer.sources]
     assert turn.llm == chat.get_config()["llm"]
-    assert turn.route is None and turn.sql is None  # filled by later slices
+    assert turn.route == answer.route and turn.sql is None
+    assert turn.route and turn.route.decided_by == "no_tables"
 
 
 def test_nothing_is_stored_when_history_is_off(pdf: Path, tmp_path: Path) -> None:
@@ -398,9 +399,13 @@ def test_version_1_saves_still_load(chat: ChatboxRAG, tmp_path: Path) -> None:
     text = meta.read_text()
     raw = json.loads(text)
     assert raw.pop("format_version") == 2 and raw["includes"].pop("tables") is False
+    del raw["members"]["documents.json"]  # new in version 2
+    (tmp_path / "s" / "documents.json").unlink()
     meta.write_text(json.dumps({**raw, "format_version": 1}))
     assert inspect_index(tmp_path / "s").format_version == 1
-    assert load(tmp_path / "s").documents == ["fruit.pdf"]
+    loaded = load(tmp_path / "s")
+    assert loaded.documents == ["fruit.pdf"]
+    assert loaded.document_info() == chat.document_info()  # the description is made again
 
 
 # --- merging --------------------------------------------------------------------------

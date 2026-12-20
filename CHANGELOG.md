@@ -5,6 +5,21 @@ All notable changes to this project are listed here. The format follows
 
 ## [0.2.0] - unreleased
 
+### Added
+
+- `ask()` and `stream()` choose between documents and tables when there are both
+  (`source="auto"`, the default). Rules look at the words of the question; the words are English.
+  `Answer.route` says what was chosen and why. When the rules cannot decide, the chat model is
+  asked (one short extra call), if it has more than 1 billion parameters or you set
+  `llm_size_class` to `small`, `medium` or `large`. Otherwise the documents are used and
+  `Answer.route.guessed` is true; `source="table"` or `source="documents"` decides.
+- `add_table(description=..., columns={"disc_pct": "discount in percent"})` explains a table to the
+  model that writes the SQL. Column meanings can also be in `<file stem>.columns.json` next to the
+  table file.
+- `add(description=...)` describes a document. Without it, a description is made from the title,
+  the headings and the frequent words, or by the chat model with `add(describe="model")`;
+  `document_info()` shows it.
+
 ### Changed
 
 - **The default chat model is now `qwen2.5:7b`** (it was `qwen2:0.5b`). Run `ollama pull qwen2.5:7b`

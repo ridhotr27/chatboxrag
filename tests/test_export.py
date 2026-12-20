@@ -163,7 +163,13 @@ def test_the_default_export_has_no_prompts_and_no_settings(pdf: Path, tmp_path: 
     chat.export(tmp_path / "d.rag")
     raw = (tmp_path / "d.rag").read_bytes()
     members = read_members(tmp_path / "d.rag")
-    assert sorted(members) == ["chunks.jsonl", "manifest.json", "pages.jsonl", "vectors.f32"]
+    assert sorted(members) == [
+        "chunks.jsonl",
+        "documents.json",
+        "manifest.json",
+        "pages.jsonl",
+        "vectors.f32",
+    ]
     manifest = json.loads(members["manifest.json"])
     assert "current" not in manifest and manifest["includes"] == {
         "prompts": False,
@@ -560,6 +566,7 @@ def test_the_export_is_a_plain_zip_with_flat_members(exported: Path) -> None:
         "pages.jsonl",
         "chunks.jsonl",
         "vectors.f32",
+        "documents.json",
     }
 
 

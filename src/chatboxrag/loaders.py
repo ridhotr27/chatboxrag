@@ -17,12 +17,14 @@ from pathlib import Path
 from pypdf import PasswordType, PdfReader
 from pypdf.errors import DependencyError
 
+from chatboxrag.catalog import describe
 from chatboxrag.errors import (
     EmptyPDFError,
     EncryptedPDFError,
     InvalidPDFError,
     PDFNotFoundError,
 )
+from chatboxrag.types import DescriptionSource
 
 logger = logging.getLogger(__name__)
 
@@ -47,12 +49,17 @@ class Page:
 
 @dataclass(frozen=True)
 class LoadedPDF:
-    """A PDF that was read and cleaned. ``pages`` holds only pages with text."""
+    """A PDF that was read and cleaned. ``pages`` holds only pages with text.
+
+    The description is part of it, so it always goes where the document goes.
+    """
 
     file: str
     file_hash: str
     page_count: int
     pages: list[Page]
+    description: str = ""
+    description_source: DescriptionSource = "auto"
 
 
 def find_pdfs(path_or_paths: str | Path | Sequence[str | Path]) -> list[Path]:
@@ -114,6 +121,7 @@ def load_pdf(path: str | Path) -> LoadedPDF:
         file_hash=hashlib.sha256(data).hexdigest(),
         page_count=len(texts),
         pages=pages,
+        description=describe([page.text for page in pages]),
     )
 
 

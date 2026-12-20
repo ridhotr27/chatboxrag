@@ -7,6 +7,7 @@ One place writes and reads every piece, so a folder and a ``.rag`` file cannot d
 * ``vectors.f32``: raw little-endian float32, row ``i`` belongs to line ``i`` of ``chunks.jsonl``.
 * ``parents.jsonl``: ``parent_child`` only.
 * ``prompts.json``: ``{rules, template}``, optional.
+* ``documents.json``: ``[{file, file_hash, n_pages, description, description_source}]``.
 * a metadata file (``index.json`` in a folder, ``manifest.json`` in a ``.rag`` file) with the
   format version, how the index was built, the documents and a SHA-256 for every other member.
 
@@ -34,6 +35,7 @@ from typing import Any, BinaryIO, Protocol, get_args
 import numpy as np
 
 import chatboxrag
+from chatboxrag.catalog import MAX_DESCRIPTION, MAX_MEANING, clean_text, describe
 from chatboxrag.chunking import Chunk, ParentRecord
 from chatboxrag.errors import IndexFormatError
 from chatboxrag.loaders import LoadedPDF, Page
@@ -49,6 +51,7 @@ from chatboxrag.tables import (
     TableRecord,
 )
 from chatboxrag.types import (
+    DescriptionSource,
     IndexSummary,
     Route,
     RouteDecision,
@@ -72,10 +75,11 @@ VECTORS = "vectors.f32"
 PARENTS = "parents.jsonl"
 PROMPTS = "prompts.json"
 DATA_MEMBERS = (PAGES, CHUNKS, VECTORS, PARENTS, PROMPTS)
+DOCUMENTS = "documents.json"
 TABLES_JSON = "tables.json"
 TABLES_DB = "tables.duckdb"  # only in a save folder
 # What a save folder can hold (history.sqlite is handled by history.py).
-FOLDER_MEMBERS = (*DATA_MEMBERS, TABLES_JSON, TABLES_DB)
+FOLDER_MEMBERS = (*DATA_MEMBERS, DOCUMENTS, TABLES_JSON, TABLES_DB)
 KNOWN_NAMES = frozenset((FOLDER_META, ZIP_META, *FOLDER_MEMBERS))
 # Only in a .rag file (format version 2); a save folder has history.sqlite (history.py).
 HISTORY_LINES = "history.jsonl"
@@ -264,6 +268,17 @@ def encode(data: IndexData, meta_name: str) -> Iterator[tuple[str, bytes | Path]
             for p in data.parents
         ]
         yield emit(PARENTS, b"".join(_line(p) for p in parents))
+    catalog = [
+        {
+            "file": doc.file,
+            "file_hash": doc.file_hash,
+            "n_pages": len(doc.pages),
+            "description": doc.description,
+            "description_source": doc.description_source,
+        }
+        for doc in sorted(data.documents, key=lambda d: (d.file, d.file_hash))
+    ]
+    yield emit(DOCUMENTS, json.dumps(catalog, ensure_ascii=True).encode("ascii"))
     if data.prompts is not None:
         yield emit(PROMPTS, json.dumps(data.prompts, ensure_ascii=True, indent=2).encode("ascii"))
     in_zip = meta_name == ZIP_META
@@ -331,6 +346,8 @@ def _table_row(record: TableRecord, *, with_values: bool) -> dict[str, Any]:
         "n_rows": info.n_rows,
         "columns": [list(column) for column in info.columns],
         "size_bytes": info.size_bytes,
+        "description": info.description,
+        "meanings": info.meanings,
     }
     if with_values:
         row["values"] = record.values
@@ -577,8 +594,11 @@ def _allowed_member(name: str, meta_name: str, version: int = FORMAT_VERSION) ->
     if version < 2:
         return False
     if meta_name == ZIP_META:
-        return name in (HISTORY_LINES, TABLES_JSON) or TABLE_MEMBER.fullmatch(name) is not None
-    return name in (TABLES_JSON, TABLES_DB)
+        return (
+            name in (DOCUMENTS, HISTORY_LINES, TABLES_JSON)
+            or TABLE_MEMBER.fullmatch(name) is not None
+        )
+    return name in (DOCUMENTS, TABLES_JSON, TABLES_DB)
 
 
 def check_container(source: Source, limits: Limits, meta_name: str) -> Meta:
@@ -941,7 +961,52 @@ def _parse_route(value: Any, where: str) -> Route:
     )
 
 
-_TABLE_KEYS = {"name", "file", "sheet", "file_hash", "n_rows", "columns", "size_bytes"}
+_DOCUMENT_KEYS = {"file", "file_hash", "n_pages", "description", "description_source"}
+
+
+def _parse_documents(
+    data: bytes, docs: Mapping[str, DocMeta], meta_name: str
+) -> dict[str, tuple[str, DescriptionSource]]:
+    """``documents.json``: the description of every listed document, by file hash."""
+    rows = _json(data, DOCUMENTS)
+    if not isinstance(rows, list) or len(rows) != len(docs):
+        raise IndexFormatError(f"{DOCUMENTS} must list the {len(docs)} documents of {meta_name}.")
+    out: dict[str, tuple[str, DescriptionSource]] = {}
+    for number, row in enumerate(rows, start=1):
+        where = f"{DOCUMENTS} document {number}"
+        if not isinstance(row, dict):
+            raise IndexFormatError(f"{where} must be an object.")
+        _only(row, _DOCUMENT_KEYS, where)
+        file_hash = _hash(_need(row, "file_hash", str, where), where)
+        doc = _known(docs, file_hash, row, where)
+        if file_hash in out or _need(row, "n_pages", int, where) != doc.n_pages:
+            raise IndexFormatError(f"{where}: listed twice, or its pages differ from {meta_name}.")
+        source = _need(row, "description_source", str, where)
+        if source not in get_args(DescriptionSource):
+            raise IndexFormatError(f"{where}: field 'description_source' has an unknown value.")
+        out[file_hash] = (_plain(row, "description", where, MAX_DESCRIPTION), source)
+    return out
+
+
+def _plain(row: Mapping[str, Any], key: str, where: str, limit: int) -> str:
+    """A description as ``catalog.clean_text`` leaves it: one line, no control characters."""
+    text: str = _need(row, key, str, where, max_len=limit)
+    if clean_text(text) != text:
+        raise IndexFormatError(f"{where}: field {key!r} must be one line of plain text.")
+    return text
+
+
+_TABLE_KEYS = {
+    "name",
+    "file",
+    "sheet",
+    "file_hash",
+    "n_rows",
+    "columns",
+    "size_bytes",
+    "description",
+    "meanings",
+}
 
 
 def _parse_tables(data: bytes, limits: Limits, meta_name: str) -> list[TableRecord]:
@@ -975,6 +1040,11 @@ def _parse_tables(data: bytes, limits: Limits, meta_name: str) -> list[TableReco
             raise IndexFormatError(f"{where} must have 1 to {MAX_COLUMNS} columns.")
         if len({column.casefold() for column, _ in columns}) != len(columns):
             raise IndexFormatError(f"{where} has two columns with the same name.")
+        meanings = _need(row, "meanings", dict, where) if "meanings" in row else {}
+        if not set(meanings) <= {column for column, _ in columns}:
+            raise IndexFormatError(f"{where}: field 'meanings' names a column that is not listed.")
+        for column in meanings:
+            _plain(meanings, column, f"{where} meanings", MAX_MEANING)
         info = TableInfo(
             name=name,
             file=_file_name(_need(row, "file", str, where, max_len=255), where),
@@ -985,6 +1055,11 @@ def _parse_tables(data: bytes, limits: Limits, meta_name: str) -> list[TableReco
             n_rows=_need(row, "n_rows", int, where, lo=0),
             columns=columns,
             size_bytes=_need(row, "size_bytes", int, where, lo=0),
+            # Missing in saves made before descriptions existed.
+            description=_plain(row, "description", where, MAX_DESCRIPTION)
+            if "description" in row
+            else "",
+            meanings=meanings,
         )
         values = {} if in_zip else _parse_values(_need(row, "values", dict, where), columns, where)
         records.append(TableRecord(info, values))
@@ -1188,17 +1263,18 @@ def _decode(
     if TABLES_JSON in meta.members:
         tables, table_members = _read_tables(source, limits, meta, meta_name)
 
-    documents = [
-        LoadedPDF(
-            file=d.file,
-            file_hash=d.file_hash,
-            page_count=d.page_count,
-            pages=[
-                Page(n, pages_by_doc[d.file_hash][n]) for n in sorted(pages_by_doc[d.file_hash])
-            ],
-        )
-        for d in meta.documents
-    ]
+    described: dict[str, tuple[str, DescriptionSource]] = {}
+    if DOCUMENTS in meta.members:
+        catalog = read_member(source, DOCUMENTS, limits.max_text_bytes)
+        _verify(DOCUMENTS, catalog, meta)
+        described = _parse_documents(catalog, docs, meta_name)
+    documents = []
+    for d in meta.documents:
+        texts = pages_by_doc[d.file_hash]
+        pages = [Page(n, texts[n]) for n in sorted(texts)]
+        # A save without documents.json: describe the document as add() would.
+        about = described.get(d.file_hash) or (describe([p.text for p in pages]), "auto")
+        documents.append(LoadedPDF(d.file, d.file_hash, d.page_count, pages, *about))
     data = IndexData(
         embedding_model=meta.model,
         dimension=meta.dimension,

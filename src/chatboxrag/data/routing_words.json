@@ -1,0 +1,32 @@
+{
+  "calculation": {
+    "average": 1, "total": 1, "sum": 1, "count": 1, "how many": 1, "how much": 1, "number of": 1,
+    "maximum": 1, "minimum": 1, "max": 1, "min": 1, "median": 1, "highest": 1, "lowest": 1,
+    "most": 1, "least": 1, "fewest": 1, "biggest": 1, "smallest": 1, "largest": 1, "cheapest": 1,
+    "best selling": 1, "worst selling": 1, "newest": 1, "oldest": 1, "earliest": 1, "top": 1, "bottom": 1, "rank": 1, "ranking": 1,
+    "per": 1, "percent": 1, "percentage": 1, "more than": 1, "less than": 1, "fewer than": 1,
+    "at least": 1, "at most": 1, "compare": 1, "compared to": 1, "list all": 1, "show me": 1,
+    "group by": 1, "sort by": 1, "sold": 1, "sell": 1
+  },
+  "meaning": {
+    "why": 3, "explain": 3, "describe": 2, "summary": 2, "summarize": 3, "summarise": 3,
+    "according to": 2, "say about": 2, "says about": 2, "mention": 2, "meaning": 2, "mean": 1,
+    "section": 2, "chapter": 2, "page": 2, "paragraph": 2, "document": 2, "pdf": 2,
+    "policy": 2, "rule": 2, "guideline": 2, "procedure": 2, "requirement": 2, "reason": 2,
+    "strategy": 2, "plan": 1, "goal": 1, "target": 1, "risk": 1, "allowed": 2,
+    "can i": 2, "do i": 2, "should i": 2, "may i": 2, "am i": 1, "can we": 1, "should we": 1,
+    "how do": 1, "how does": 1, "how should": 2, "what happens": 2, "what if": 2
+  },
+  "ordinary_names": [
+    "address", "age", "amount", "category", "city", "code", "comment", "count", "country",
+    "customer", "date", "day", "description", "email", "employee", "group", "id", "item", "label",
+    "level", "location", "manager", "month", "name", "note", "number", "order", "person", "phone",
+    "place", "price", "product", "quantity", "region", "role", "size", "staff", "state", "status",
+    "time", "title", "type", "unit", "user", "value", "week", "year"
+  ],
+  "weights": {
+    "table_name": 1, "column_name": 1, "ordinary_name": 0.5, "value": 1,
+    "document_name": 3, "document_name_word": 1
+  },
+  "limits": { "calculation": 1.5, "value": 1, "document_name_word": 2 }
+}

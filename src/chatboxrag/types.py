@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 SizeClass = Literal["tiny", "small", "medium", "large"]
 RouteSource = Literal["documents", "table"]
+DescriptionSource = Literal["user", "model", "auto"]
 RouteDecision = Literal["forced", "no_tables", "no_documents", "rules", "llm", "guess"]
 # Two configurations this close (in questions) may differ only by chance.
 NEAR_TIE_QUESTIONS = 2
@@ -55,7 +56,7 @@ class Answer:
         search_question: For a follow-up question, the text that was searched instead of the
             question: the model's rewrite, or the previous question plus this one. ``None``
             when the question itself was searched.
-        route: Where the answer came from and why; ``None`` when ``source`` was not given.
+        route: Where the answer came from and why.
         table: For an answer from tables, the SQL and its rows. ``sources`` is then empty.
     """
 
@@ -156,6 +157,8 @@ class TableInfo:
         n_rows: Number of rows, without the header.
         columns: Name and DuckDB type of each column.
         size_bytes: Size of the source file.
+        description: What the table holds, as given to ``add_table``; empty if it was not.
+        meanings: What columns mean, for the columns that were explained.
     """
 
     name: str
@@ -165,6 +168,8 @@ class TableInfo:
     n_rows: int
     columns: list[tuple[str, str]]
     size_bytes: int
+    description: str = ""
+    meanings: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -352,12 +357,18 @@ class DocumentSummary:
         n_pages: Pages with text that are kept (needed by ``reindex()``).
         n_chunks: Embedded chunks; with ``parent_child`` these are the children.
         n_parents: Parents given to the model; 0 unless the method is ``parent_child``.
+        description: What the document is about. An automatic one is made of its title,
+            headings and frequent words, so it is text from the PDF and untrusted.
+        description_source: ``"user"`` when it was given to ``add``, ``"model"`` when the
+            chat model wrote it (``add(describe="model")``), else ``"auto"``.
     """
 
     file: str
     n_pages: int
     n_chunks: int
     n_parents: int
+    description: str = ""
+    description_source: DescriptionSource = "auto"
 
 
 @dataclass(frozen=True)

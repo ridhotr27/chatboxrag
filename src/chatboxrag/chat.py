@@ -19,6 +19,12 @@ import numpy as np
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models import BaseChatModel
 
+from chatboxrag.catalog import (
+    SUMMARY_MAX_TOKENS,
+    check_description,
+    check_meanings,
+    summarize,
+)
 from chatboxrag.chunking import (
     CHUNK_SETTING_NAMES,
     chunking_info,
@@ -63,7 +69,7 @@ from chatboxrag.evaluate import (
 from chatboxrag.export import extract_tables, read_rag, write_rag
 from chatboxrag.formats import TABLES_DB, IndexData, make_limits, select_documents
 from chatboxrag.graph import (
-    AskTables,
+    JudgeRoute,
     answer_question,
     build_graph,
     retrieve_sources,
@@ -80,7 +86,7 @@ from chatboxrag.ingest import (
     make_progress,
     rebuild_store,
 )
-from chatboxrag.loaders import find_pdfs, load_pdf
+from chatboxrag.loaders import LoadedPDF, find_pdfs, load_pdf
 from chatboxrag.models import (
     DEFAULT_EMBEDDINGS,
     DEFAULT_LLM,
@@ -109,6 +115,12 @@ from chatboxrag.prompts import (
     warn_if_large,
 )
 from chatboxrag.recommend import detect_language, recommend_settings
+from chatboxrag.routing import (
+    JUDGE_MIN_BILLIONS,
+    ROUTE_MAX_TOKENS,
+    choose_route,
+    judge_route,
+)
 from chatboxrag.sql import TableReply, answer_table
 from chatboxrag.store import ChromaStore, plan_add
 from chatboxrag.tables import TableRecord, TableStore, extra_installed, require_extra
@@ -255,6 +267,8 @@ class ChatboxRAG:
             )
         self._llm: BaseChatModel = llm
         self._llm_name = llm_name
+        # The same model with other options, for a route or a summary (see _helper_llm).
+        self._helpers: dict[tuple[Any, ...], BaseChatModel] = {}
         self._model_label = _label(llm, llm_name)
         self._detected_size: SizeClass = size_class(llm_name) if llm_name else "small"
         # The embedder that made the index (``_embeddings``) can differ from the one that is
@@ -313,6 +327,25 @@ class ChatboxRAG:
         self._opened.append(model)
         return model
 
+    def _helper_llm(self, max_tokens: int) -> BaseChatModel:
+        """The chat model with temperature 0 and a short reply; a ready-made one as it is."""
+        if self._llm_name is None:
+            return self._llm
+        # The same num_ctx as for answers: another one can make Ollama load the model again.
+        num_ctx, keep_alive = self._settings.num_ctx, self._settings.keep_alive
+        key = (self._llm_name, max_tokens, num_ctx, keep_alive)
+        if key not in self._helpers:
+            self._helpers[key] = self._open_llm(
+                self._llm_name,
+                self._url,
+                temperature=0.0,
+                num_ctx=num_ctx,
+                max_tokens=max_tokens,
+                seed=None,
+                keep_alive=keep_alive,
+            )
+        return self._helpers[key]
+
     def _open_embedder(self, name: str, url: str, keep_alive: int) -> OllamaEmbedder:
         """An embedding model in Ollama that ``close()`` disconnects."""
         model = OllamaEmbedder(name, url, keep_alive)
@@ -343,7 +376,14 @@ class ChatboxRAG:
         children, and the parents are counted in ``n_parents``.
         """
         return [
-            DocumentSummary(doc.file, doc.n_pages, doc.n_chunks, doc.n_parents)
+            DocumentSummary(
+                doc.file,
+                doc.n_pages,
+                doc.n_chunks,
+                doc.n_parents,
+                doc.description,
+                doc.description_source,
+            )
             for doc in self._store.documents()
         ]
 
@@ -356,6 +396,8 @@ class ChatboxRAG:
         self,
         path_or_paths: str | Path | Sequence[str | Path],
         *,
+        description: str | None = None,
+        describe: str = "auto",
         progress: Progress = None,
     ) -> list[AddResult]:
         """Index a PDF, a list of PDFs, or the PDFs in a folder.
@@ -365,6 +407,13 @@ class ChatboxRAG:
 
         Args:
             path_or_paths: A file, a folder, or a list of them.
+            description: What the document is about, in up to 1,000 characters; only with one
+                PDF. For a PDF that is already indexed, it replaces the description.
+            describe: How to make a description when you give none. ``"auto"`` uses the title,
+                the headings and the frequent words. ``"model"`` asks the chat model for a
+                short summary of the start of each PDF (one call each); it never replaces a
+                description from you. ``document_info()`` shows the result. The model reads
+                it when it has to choose between documents and tables.
             progress: ``True`` prints progress to stderr; a function ``f(done, total)``
                 is called with chunk counts. If the function raises, ``add`` stops
                 and the index stays as it was.
@@ -376,15 +425,21 @@ class ChatboxRAG:
             PDFNotFoundError: A path does not exist.
             InvalidPDFError: A file is not a readable PDF.
             EmptyPDFError: A PDF has no usable text or needs a password to open.
-            ConfigError: Two different files in this call have the same name, or the
-                index is out of date (run ``reindex()``).
-            ModelNotInstalledError: The embedding model is not installed.
+            ConfigError: Two different files in this call have the same name, the
+                index is out of date (run ``reindex()``), or ``description`` is invalid or
+                given for several PDFs, or ``describe`` is unknown.
+            ModelNotInstalledError: The embedding model is not installed, or with
+                ``describe="model"`` the chat model.
             OllamaUnreachableError: Ollama cannot be reached.
         """
         callback = make_progress(progress)
+        about = None if description is None else check_description(description)
+        if describe not in ("auto", "model"):
+            raise ConfigError(f"describe must be 'auto' or 'model'; got {describe!r}.")
+        summaries = describe == "model" and about is None
         started = time.perf_counter()
         self._sync_empty_index()
-        self._checker.require("embeddings")
+        self._checker.require("embeddings", *(["llm"] if summaries else []))
         stale = self._stale()
         if stale:
             raise ConfigError(
@@ -392,19 +447,33 @@ class ChatboxRAG:
                 "Run reindex() before adding more documents."
             )
         self._check_chunk_size()
-        docs = [load_pdf(path) for path in find_pdfs(path_or_paths)]
+        paths = find_pdfs(path_or_paths)
+        if about is not None and len(paths) != 1:
+            raise ConfigError(
+                f"description= is for one PDF; got {len(paths)}. Add them one by one."
+            )
+        docs = [load_pdf(path) for path in paths]
+        if about is not None:
+            docs = [replace(docs[0], description=about, description_source="user")]
         plan, outdated = plan_add(
             [(doc.file, doc.file_hash) for doc in docs], self._store.documents()
         )
 
         todo = [doc for doc, step in zip(docs, plan, strict=True) if step.status != "skipped"]
         embedded = chunk_and_embed(todo, self._chunker, self._embeddings, progress=callback)
+        summarizing = time.perf_counter()
+        written = self._summaries(docs) if summaries else {}
+        started += time.perf_counter() - summarizing  # not part of the index time
 
         # Write new data first, then drop what it replaced.
         for doc, chunks, vectors in embedded:
             self._store.add(chunks, vectors, [doc])
         for file_hash in outdated - {step.file_hash for step in plan if step.status != "skipped"}:
             self._store.remove(file_hash)
+        if about is not None:  # also for content that was skipped
+            self._store.describe(docs[0].file_hash, about)
+        for file_hash, summary in written.items():
+            self._store.describe(file_hash, summary, "model")
         seconds, pages, timed = self._index_timing
         self._index_timing = (
             seconds + time.perf_counter() - started,
@@ -418,6 +487,33 @@ class ChatboxRAG:
             for step in plan
         ]
 
+    def _summaries(self, docs: Sequence[LoadedPDF]) -> dict[str, str]:
+        """Descriptions by the chat model, by file hash; not where the user wrote one."""
+        own = {doc.file_hash for doc in self._store.documents() if doc.description_source == "user"}
+        llm = self._helper_llm(SUMMARY_MAX_TOKENS)
+        out, failed = {}, []
+        for doc in {doc.file_hash: doc for doc in docs}.values():
+            if doc.file_hash in own:
+                continue
+            summary = ""
+            try:
+                pages = [page.text for page in doc.pages]
+                summary = summarize(pages, llm, num_ctx=self._settings.num_ctx)
+            except Exception as error:  # noqa: BLE001  # the PDF can be used without a summary
+                logger.warning("summarizing a document failed (%s)", type(error).__name__)
+            if summary:
+                out[doc.file_hash] = summary
+            else:
+                failed.append(doc.file)
+        if failed:
+            warnings.warn(
+                f"the model wrote no summary for {', '.join(failed)}: the automatic or earlier "
+                "description is used.",
+                UserWarning,
+                stacklevel=3,
+            )
+        return out
+
     def ask(
         self,
         question: str,
@@ -430,23 +526,31 @@ class ChatboxRAG:
     ) -> Answer:
         """Answer a question from the indexed documents, or from the tables.
 
+        When there are both, rules look at the words of the question to choose one (never
+        both); ``Answer.route`` says which and why. The words are English. When the rules cannot
+        decide, the chat model is asked (one short extra call), if it has more than 1 billion
+        parameters according to Ollama. The size of a model object you passed in is unknown: it
+        is asked only if you set ``llm_size_class`` to ``"small"``, ``"medium"`` or ``"large"``.
+        When nothing decides, the documents are used and ``Answer.route.guessed`` is true: give
+        ``source`` to decide yourself.
+
         With ``history=True`` the question and answer are stored, and the model sees the last
         ``history_turns`` turns of the conversation. A follow-up question is first rewritten so
         that search can understand it (``rewrite_followups``); ``Answer.search_question`` is the
         text that was searched. If the history cannot be read or written, the question is still
         answered, with a warning.
 
-        With ``source="table"`` the model writes one SQL query over the tables. It is checked and
+        For a table question the model writes one SQL query over the tables. It is checked and
         run read-only, and the model puts the rows into words; no rows or a single value need no
         model for that. ``Answer.table`` has the SQL and the rows. Models under about 3B often
         write wrong SQL, so read it when the answer matters.
 
         Args:
             question: The question.
-            files: Only use these file names (documents only).
+            files: Only use these file names. The answer then comes from the documents.
             prompts: Extra rules for this call only, added after the stored rules. For tables
                 they apply to the answer text, not to the SQL.
-            source: ``"documents"`` or ``"table"``. ``"auto"`` uses the documents.
+            source: ``"documents"`` or ``"table"``; ``"auto"`` chooses.
             session_id: Store the turn in this conversation (ids are in ``sessions()``);
                 ``None`` uses the current one. It does not change which one is current.
             use_history: ``False`` answers this question on its own (it is still stored);
@@ -464,8 +568,8 @@ class ChatboxRAG:
         """
         rules = self._call_rules(prompts)
         self._check_session(session_id, use_history)
-        route = self._forced_route(source, files)
-        ask_tables = self._prepare(route, stacklevel=4)
+        route = self._route(source, files)
+        self._prepare(route, stacklevel=4)
         asked_at = datetime.now(UTC)
         answer = answer_question(
             self._graph,
@@ -474,9 +578,13 @@ class ChatboxRAG:
             rules=rules,
             template=self._template,
             history=self._earlier_turns(session_id, use_history, stacklevel=3),
-            ask_tables=ask_tables,
+            route=route,
+            choose_route=None if route else self._choose_route,
+            judge_route=None if route else self._route_judge(),
+            ask_tables=self._ask_tables,
         )
-        answer = replace(answer, route=route)
+        if route is None and answer.route and answer.route.source == "documents":
+            self._warn_stale(stacklevel=3)
         if not self._settings.history:
             return answer
         stored_in = self._store_turn(question, answer, asked_at, session_id, stacklevel=3)
@@ -501,8 +609,8 @@ class ChatboxRAG:
         """
         rules = self._call_rules(prompts)
         self._check_session(session_id, use_history)
-        route = self._forced_route(source, files)
-        ask_tables = self._prepare(route, stacklevel=4)
+        route = self._route(source, files)
+        self._prepare(route, stacklevel=4)
         asked_at = datetime.now(UTC)
         answer = stream_answer(
             self._graph,
@@ -511,21 +619,25 @@ class ChatboxRAG:
             rules=rules,
             template=self._template,
             history=self._earlier_turns(session_id, use_history, stacklevel=3),
-            ask_tables=ask_tables,
+            route=route,
+            choose_route=None if route else self._choose_route,
+            judge_route=None if route else self._route_judge(),
+            ask_tables=self._ask_tables,
         )
-        answer.route = route
+        if route is None and answer.route and answer.route.source == "documents":
+            self._warn_stale(stacklevel=3)
         if not self._settings.history:
             return answer
 
         def store(text: str) -> None:
-            whole = Answer(text, answer.sources, route=route, table=answer.table)
+            whole = Answer(text, answer.sources, route=answer.route, table=answer.table)
             self._store_turn(question, whole, asked_at, session_id, stacklevel=4)
 
         return AnswerStream(
             answer.sources,
             record_stream(answer, store),
             answer.search_question,
-            route,
+            answer.route,
             answer.table,
         )
 
@@ -1038,7 +1150,13 @@ class ChatboxRAG:
     # --- tables ----------------------------------------------------------------------
 
     def add_table(
-        self, path: str | Path, name: str | None = None, sheet: str | None = None
+        self,
+        path: str | Path,
+        name: str | None = None,
+        sheet: str | None = None,
+        *,
+        description: str | None = None,
+        columns: Mapping[str, str] | None = None,
     ) -> list[TableInfo]:
         """Store a CSV, Excel (``.xlsx``, ``.xlsm``) or Parquet file as a table.
 
@@ -1047,22 +1165,38 @@ class ChatboxRAG:
         read: a formula gives its saved result, and macros never run. A file of more than
         100 MB gives a warning, and one above ``max_table_bytes`` is refused.
 
+        The model that writes the SQL sees ``description`` and ``columns``: explain names that
+        are short or unclear. Meanings can also be in a JSON file next to the table file, named
+        ``<file name without its ending>.columns.json``: ``{"disc_pct": "discount in percent"}``.
+
         Args:
             path: The file. CSV must be UTF-8.
             name: Name of the table: lowercase letters, digits and ``_``. ``None`` makes one
                 from the file name (and the sheet name).
             sheet: Only this sheet of a workbook; ``None`` makes a table of every sheet with data.
+            description: What the table holds, in up to 1,000 characters. For a workbook it is
+                given to every sheet.
+            columns: What columns mean: column name to a text of up to 300 characters. It wins
+                over the JSON file, column by column.
 
         Returns:
             The new tables. If one cannot be added, none is.
 
         Raises:
             ExtraNotInstalledError: The ``[tables]`` extra is not installed.
-            TableError: The file cannot be read completely, or is too big.
-            ConfigError: The name is invalid or taken, or there is no such sheet.
+            TableError: The file or its ``.columns.json`` cannot be read completely, or is too big.
+            ConfigError: The name is invalid or taken, there is no such sheet, or ``description``
+                or ``columns`` is invalid or names a column that does not exist.
         """
         require_extra()
-        added, notes = self._tables.add(Path(path), name, sheet, self._settings.max_table_bytes)
+        added, notes = self._tables.add(
+            Path(path),
+            name,
+            sheet,
+            self._settings.max_table_bytes,
+            "" if description is None else check_description(description),
+            {} if columns is None else check_meanings(columns, "columns="),
+        )
         for note in notes:
             warnings.warn(note, UserWarning, stacklevel=2)
         return added
@@ -1866,8 +2000,8 @@ class ChatboxRAG:
             max_tokens=settings.max_tokens,
         )
 
-    def _forced_route(self, source: str, files: str | Sequence[str] | None) -> Route | None:
-        """Check ``source``; ``None`` for ``"auto"``."""
+    def _route(self, source: str, files: str | Sequence[str] | None) -> Route | None:
+        """Check ``source``; ``None`` when the question has to decide."""
         choices = ("auto", "documents", "table")
         if source not in choices:
             raise ConfigError(
@@ -1875,6 +2009,12 @@ class ChatboxRAG:
                 f"{did_you_mean(source, choices)}"
             )
         if source == "auto":
+            if not self._tables.names():
+                return Route("documents", "no_tables", "there are no tables")
+            if files is not None:
+                return Route("documents", "forced", "files= was given")
+            if self._store.count() == 0:
+                return Route("table", "no_documents", "there are no documents")
             return None
         if source == "documents":
             return Route("documents", "forced", "source='documents' was given")
@@ -1884,14 +2024,34 @@ class ChatboxRAG:
             raise ConfigError("files= chooses documents; it cannot be used with source='table'.")
         return Route("table", "forced", "source='table' was given")
 
-    def _prepare(self, route: Route | None, stacklevel: int) -> AskTables | None:
-        """Check what the answer needs; return what asks the tables when it comes from them."""
-        if route is not None and route.source == "table":
+    def _choose_route(self, question: str) -> Route:
+        """Choose documents or tables by the rules."""
+        return choose_route(question, self._tables.records(), self._store.documents())
+
+    def _route_judge(self) -> JudgeRoute | None:
+        """Asks the chat model to choose; ``None`` if it is too small or its size is unknown."""
+        if self._settings.llm_size_class in ("small", "medium", "large"):  # the user says so
+            return self._judge_route
+        billions = self._checker.llm_billions
+        return self._judge_route if billions and billions > JUDGE_MIN_BILLIONS else None
+
+    def _judge_route(self, question: str) -> Route:
+        """Choose documents or tables by the chat model."""
+        return judge_route(
+            question,
+            self._tables.records(),
+            self._store.documents(),
+            self._helper_llm(ROUTE_MAX_TOKENS),
+            num_ctx=self._settings.num_ctx,
+        )
+
+    def _prepare(self, route: Route | None, stacklevel: int) -> None:
+        """Check what the answer needs, as far as the source is known."""
+        if route is None or route.source == "table":
             self._checker.require("llm")
-            return self._ask_tables
+            return
         self._checker.require("embeddings", "llm")
         self._warn_stale(stacklevel=stacklevel)
-        return None
 
     def _stale(self) -> tuple[str, str] | None:
         """``(built with, now set to)`` when the index no longer matches, else ``None``."""
