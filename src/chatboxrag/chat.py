@@ -63,6 +63,7 @@ from chatboxrag.evaluate import (
 from chatboxrag.export import extract_tables, read_rag, write_rag
 from chatboxrag.formats import TABLES_DB, IndexData, make_limits, select_documents
 from chatboxrag.graph import (
+    AskTables,
     answer_question,
     build_graph,
     retrieve_sources,
@@ -83,6 +84,7 @@ from chatboxrag.loaders import find_pdfs, load_pdf
 from chatboxrag.models import (
     DEFAULT_EMBEDDINGS,
     DEFAULT_LLM,
+    LocalChatOllama,
     ModelChecker,
     OllamaEmbedder,
     build_chat_model,
@@ -107,6 +109,7 @@ from chatboxrag.prompts import (
     warn_if_large,
 )
 from chatboxrag.recommend import detect_language, recommend_settings
+from chatboxrag.sql import TableReply, answer_table
 from chatboxrag.store import ChromaStore, plan_add
 from chatboxrag.tables import TableRecord, TableStore, extra_installed, require_extra
 from chatboxrag.types import (
@@ -119,6 +122,7 @@ from chatboxrag.types import (
     DocumentSummary,
     EvalReport,
     Recommendation,
+    Route,
     SessionInfo,
     SizeClass,
     Source,
@@ -233,8 +237,10 @@ class ChatboxRAG:
             warn_if_remote(url)
         self._warn_ignored(config, llm_name, embeddings_name)
 
+        # Models made here, also replaced ones: a stream may still use them. close() closes them.
+        self._opened: list[LocalChatOllama | OllamaEmbedder] = []
         if isinstance(llm, str):
-            llm = build_chat_model(
+            llm = self._open_llm(
                 parse_model_name(llm),
                 url,
                 temperature=self._settings.temperature,
@@ -244,7 +250,7 @@ class ChatboxRAG:
                 keep_alive=self._settings.keep_alive,
             )
         if isinstance(embeddings, str):
-            embeddings = OllamaEmbedder(
+            embeddings = self._open_embedder(
                 parse_model_name(embeddings), url, self._settings.keep_alive
             )
         self._llm: BaseChatModel = llm
@@ -284,6 +290,7 @@ class ChatboxRAG:
     def close(self) -> None:
         """Release the index, the history and the tables. Afterwards the object cannot be used.
 
+        The connections to Ollama are closed too, except those of model objects you passed in.
         What was not saved is lost. Safe to call twice. A ``with`` block
         does this at its end: ``with ChatboxRAG() as rag: ...``.
         """
@@ -297,6 +304,20 @@ class ChatboxRAG:
         history.close()
         tables.close()
         store.close()
+        for model in self._opened:
+            model.close()
+
+    def _open_llm(self, name: str, url: str, **options: Any) -> BaseChatModel:
+        """A chat model in Ollama that ``close()`` disconnects."""
+        model = build_chat_model(name, url, **options)
+        self._opened.append(model)
+        return model
+
+    def _open_embedder(self, name: str, url: str, keep_alive: int) -> OllamaEmbedder:
+        """An embedding model in Ollama that ``close()`` disconnects."""
+        model = OllamaEmbedder(name, url, keep_alive)
+        self._opened.append(model)
+        return model
 
     def __enter__(self) -> "ChatboxRAG":
         """Return the object itself; the ``with`` block closes it."""
@@ -403,10 +424,11 @@ class ChatboxRAG:
         files: str | Sequence[str] | None = None,
         prompts: str | Sequence[str] | None = None,
         *,
+        source: str = "auto",
         session_id: str | None = None,
         use_history: bool | None = None,
     ) -> Answer:
-        """Answer a question from the indexed documents.
+        """Answer a question from the indexed documents, or from the tables.
 
         With ``history=True`` the question and answer are stored, and the model sees the last
         ``history_turns`` turns of the conversation. A follow-up question is first rewritten so
@@ -414,10 +436,17 @@ class ChatboxRAG:
         text that was searched. If the history cannot be read or written, the question is still
         answered, with a warning.
 
+        With ``source="table"`` the model writes one SQL query over the tables. It is checked and
+        run read-only, and the model puts the rows into words; no rows or a single value need no
+        model for that. ``Answer.table`` has the SQL and the rows. Models under about 3B often
+        write wrong SQL, so read it when the answer matters.
+
         Args:
             question: The question.
-            files: Only use these file names.
-            prompts: Extra rules for this call only, added after the stored rules.
+            files: Only use these file names (documents only).
+            prompts: Extra rules for this call only, added after the stored rules. For tables
+                they apply to the answer text, not to the SQL.
+            source: ``"documents"`` or ``"table"``. ``"auto"`` uses the documents.
             session_id: Store the turn in this conversation (ids are in ``sessions()``);
                 ``None`` uses the current one. It does not change which one is current.
             use_history: ``False`` answers this question on its own (it is still stored);
@@ -425,15 +454,18 @@ class ChatboxRAG:
 
         Raises:
             ConfigError: A rule in ``prompts`` is invalid, ``session_id`` is unknown, or
-                ``session_id`` or ``use_history=True`` is given while history is off.
+                ``session_id`` or ``use_history=True`` is given while history is off. Or
+                ``source="table"`` without tables or with ``files``.
+            QueryError: For tables: no SQL worked, also after one retry, or it took too long.
+            TableError: The stored tables cannot be read.
             ModelNotInstalledError: A model is not installed.
             OllamaUnreachableError: Ollama cannot be reached.
             ModelError: Ollama reported another failure.
         """
         rules = self._call_rules(prompts)
         self._check_session(session_id, use_history)
-        self._checker.require("embeddings", "llm")
-        self._warn_stale(stacklevel=3)
+        route = self._forced_route(source, files)
+        ask_tables = self._prepare(route, stacklevel=4)
         asked_at = datetime.now(UTC)
         answer = answer_question(
             self._graph,
@@ -442,7 +474,9 @@ class ChatboxRAG:
             rules=rules,
             template=self._template,
             history=self._earlier_turns(session_id, use_history, stacklevel=3),
+            ask_tables=ask_tables,
         )
+        answer = replace(answer, route=route)
         if not self._settings.history:
             return answer
         stored_in = self._store_turn(question, answer, asked_at, session_id, stacklevel=3)
@@ -454,20 +488,21 @@ class ChatboxRAG:
         files: str | Sequence[str] | None = None,
         prompts: str | Sequence[str] | None = None,
         *,
+        source: str = "auto",
         session_id: str | None = None,
         use_history: bool | None = None,
     ) -> AnswerStream:
         """Like ``ask``, but return the answer text piece by piece.
 
-        Iterate the result for the text; ``sources`` and ``search_question`` are available at
-        once (a follow-up question is rewritten during this call).
+        Iterate the result for the text; everything else is available at once (a follow-up
+        question is rewritten, and the SQL for a table question runs, during this call).
         Errors are the same as for ``ask``; some can occur while iterating. With
         ``history=True`` the turn is stored when the answer has been read to the end.
         """
         rules = self._call_rules(prompts)
         self._check_session(session_id, use_history)
-        self._checker.require("embeddings", "llm")
-        self._warn_stale(stacklevel=3)
+        route = self._forced_route(source, files)
+        ask_tables = self._prepare(route, stacklevel=4)
         asked_at = datetime.now(UTC)
         answer = stream_answer(
             self._graph,
@@ -476,15 +511,23 @@ class ChatboxRAG:
             rules=rules,
             template=self._template,
             history=self._earlier_turns(session_id, use_history, stacklevel=3),
+            ask_tables=ask_tables,
         )
+        answer.route = route
         if not self._settings.history:
             return answer
 
         def store(text: str) -> None:
-            whole = Answer(text=text, sources=answer.sources)
+            whole = Answer(text, answer.sources, route=route, table=answer.table)
             self._store_turn(question, whole, asked_at, session_id, stacklevel=4)
 
-        return AnswerStream(answer.sources, record_stream(answer, store), answer.search_question)
+        return AnswerStream(
+            answer.sources,
+            record_stream(answer, store),
+            answer.search_question,
+            route,
+            answer.table,
+        )
 
     def new_session(self) -> str:
         """Start a new conversation and make it the current one.
@@ -854,7 +897,7 @@ class ChatboxRAG:
             embeddings = (
                 self._target_embeddings
                 if label == self._target_label
-                else OllamaEmbedder(name or "", self._url, resolved.keep_alive)
+                else self._open_embedder(name or "", self._url, resolved.keep_alive)
             )
             if printer is not None:
                 printer.index(step, len(groups), config_label(configs[first]))
@@ -944,7 +987,7 @@ class ChatboxRAG:
                 "judge_llm must be 'ollama:<name>', a LangChain chat model object or None; "
                 f"got {type(judge_llm).__name__}."
             )
-        judge = build_chat_model(
+        judge = self._open_llm(
             name,
             self._url,
             temperature=0.0,
@@ -963,7 +1006,7 @@ class ChatboxRAG:
         )
         if name is None or (config.llm is None and unchanged):
             return self._llm, self._model_label
-        llm = build_chat_model(
+        llm = self._open_llm(
             name,
             self._url,
             temperature=settings.temperature,
@@ -1809,6 +1852,47 @@ class ChatboxRAG:
             rewrite_followups=self._settings.rewrite_followups,
         )
 
+    def _ask_tables(self, question: str) -> TableReply:
+        """Write and run the SQL for a question."""
+        settings = self._settings
+        return answer_table(
+            self._tables,
+            self._llm,
+            question,
+            sample_rows=settings.table_sample_rows,
+            max_rows=settings.table_max_rows,
+            timeout=settings.table_timeout,
+            num_ctx=settings.num_ctx,
+            max_tokens=settings.max_tokens,
+        )
+
+    def _forced_route(self, source: str, files: str | Sequence[str] | None) -> Route | None:
+        """Check ``source``; ``None`` for ``"auto"``."""
+        choices = ("auto", "documents", "table")
+        if source not in choices:
+            raise ConfigError(
+                f"source must be one of {', '.join(choices)}; got {source!r}."
+                f"{did_you_mean(source, choices)}"
+            )
+        if source == "auto":
+            return None
+        if source == "documents":
+            return Route("documents", "forced", "source='documents' was given")
+        if not self._tables.names():
+            raise ConfigError("source='table' needs a table; add one with add_table().")
+        if files is not None:
+            raise ConfigError("files= chooses documents; it cannot be used with source='table'.")
+        return Route("table", "forced", "source='table' was given")
+
+    def _prepare(self, route: Route | None, stacklevel: int) -> AskTables | None:
+        """Check what the answer needs; return what asks the tables when it comes from them."""
+        if route is not None and route.source == "table":
+            self._checker.require("llm")
+            return self._ask_tables
+        self._checker.require("embeddings", "llm")
+        self._warn_stale(stacklevel=stacklevel)
+        return None
+
     def _stale(self) -> tuple[str, str] | None:
         """``(built with, now set to)`` when the index no longer matches, else ``None``."""
         if self._store.count() == 0:
@@ -1920,7 +2004,7 @@ class ChatboxRAG:
             return self._llm, None, detected
         if new_model is _KEEP and not changed:
             return self._llm, name, detected
-        llm = build_chat_model(
+        llm = self._open_llm(
             name,
             self._url,
             temperature=resolved.temperature,
@@ -1937,7 +2021,7 @@ class ChatboxRAG:
             return self._target_embeddings, self._target_name
         if isinstance(new, str):
             name = parse_model_name(new)
-            return OllamaEmbedder(name, self._url, resolved.keep_alive), name
+            return self._open_embedder(name, self._url, resolved.keep_alive), name
         if not isinstance(new, Embeddings):
             raise ConfigError(
                 "embeddings must be 'ollama:<name>' or a LangChain embeddings object; "
@@ -2041,6 +2125,8 @@ class ChatboxRAG:
                 asked_at=asked_at,
                 sources=sources,
                 llm=self._model_label,
+                route=answer.route,
+                sql=None if answer.table is None else answer.table.sql,
             )
         except (HistoryError, ConfigError) as error:  # ConfigError: closed while streaming
             logger.warning("a turn was not stored in the chat history: %s", error)

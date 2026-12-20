@@ -24,6 +24,11 @@ REWRITE_RULE = (
     "Rewrite the last question so it can be understood without the conversation. "
     "Return only the question."
 )
+REWRITE_EXAMPLE = "How much does a hotel room in Paris with breakfast cost?"
+_REWRITE_SAMPLE = (
+    "Example:\nEarlier question: How much does a hotel room in Paris cost?\n"
+    f"Last question: and with breakfast?\nQuestion: {REWRITE_EXAMPLE}"
+)
 # A rewrite may be this much longer than the question, but short follow-ups ("and in 2023?")
 # need room to be spelled out.
 REWRITE_GROWTH = 4
@@ -48,6 +53,7 @@ PROMPT_PRESETS: dict[str, list[str]] = {
 
 _TAG = re.compile(r"<(/?)context>", re.IGNORECASE)
 _ANY_TAG = re.compile(r"<(/?)(context|history)>", re.IGNORECASE)
+_END_MARKS = re.compile(r"[^\w)\]%+#]+$")  # keeps the end of "C++", "C#", "50%" and "(x)"
 _QUOTES = {'"': '"', "'": "'", "\u201c": "\u201d"}
 
 # Phrases that mean the reply says it does not know (looked for in its first sentence).
@@ -182,7 +188,10 @@ def fence_history(history: Sequence[tuple[str, str]]) -> str:
 
 def rewrite_prompt(question: str, history: Sequence[tuple[str, str]]) -> str:
     """Ask for the question in a form that search can use without the conversation."""
-    return f"{REWRITE_RULE}\n\n{fence_history(history)}\n\nLast question: {question}\nQuestion:"
+    return (
+        f"{REWRITE_RULE}\n\n{_REWRITE_SAMPLE}\n\n{fence_history(history)}\n\n"
+        f"Last question: {question}\nQuestion:"
+    )
 
 
 def check_rewrite(reply: str, question: str) -> str | None:
@@ -193,7 +202,18 @@ def check_rewrite(reply: str, question: str) -> str | None:
     limit = min(REWRITE_MAX_CHARS, max(REWRITE_MIN_LIMIT, REWRITE_GROWTH * len(question)))
     if not text or len(text.splitlines()) > 1 or len(text) > limit or is_refusal(text):
         return None
+    if same_question(text, REWRITE_EXAMPLE):  # small models sometimes repeat the example
+        return None
     return text
+
+
+def same_question(one: str, two: str) -> bool:
+    """Whether two questions differ only in case, whitespace and punctuation at the end."""
+
+    def plain(text: str) -> str:
+        return _END_MARKS.sub("", " ".join(text.split())).casefold()
+
+    return plain(one) == plain(two)
 
 
 def fallback_search(question: str, history: Sequence[tuple[str, str]]) -> str:

@@ -37,6 +37,12 @@ MAX_HISTORY_TURNS = 20
 REWRITE_FOLLOWUPS = True
 HISTORY_QUESTION_CHARS = 500  # an earlier question is cut at this length in prompts
 MAX_TABLE_BYTES = 1 << 30  # 1 GiB: a bigger table file is refused
+TABLE_SAMPLE_ROWS = 3  # sample rows per table in the SQL prompt
+MAX_TABLE_SAMPLE_ROWS = 20
+TABLE_MAX_ROWS = 1_000  # rows returned for a table question
+TABLE_ROWS_LIMIT = 100_000  # the most table_max_rows may be
+TABLE_TIMEOUT = 10  # seconds one SQL query may run
+MAX_TABLE_TIMEOUT = 86_400
 TABLE_WARN_BYTES = 100_000_000  # a table file above this size gives a warning
 
 # parent_child (slice 8: 7e measured 2000/400/top_k 2 as clearly worst, 800/300/top_k 4 best)

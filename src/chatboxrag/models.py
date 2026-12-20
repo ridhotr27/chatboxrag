@@ -9,7 +9,7 @@ import logging
 import os
 import re
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -17,7 +17,6 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 import ollama
 from langchain_core.embeddings import Embeddings
-from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_ollama import ChatOllama
@@ -249,7 +248,8 @@ def list_models(url: str) -> list[ModelInfo]:
         ModelError: The server answered with something unexpected.
     """
     try:
-        response = make_client(url, CHECK_TIMEOUT).list()
+        with closing(make_client(url, CHECK_TIMEOUT)) as client:
+            response = client.list()
         models = []
         for entry in response.models:
             details = entry.details
@@ -342,8 +342,12 @@ def _from_response(error: ollama.ResponseError, model: str, url: str) -> Chatbox
 # --- models ----------------------------------------------------------------
 
 
-class _LocalChatOllama(ChatOllama):
+class LocalChatOllama(ChatOllama):
     """``ChatOllama`` that raises ChatboxRAG errors, also in the middle of a stream."""
+
+    def close(self) -> None:
+        """Close the connections to Ollama. The async client is never used, so it has none."""
+        self._client.close()  # type: ignore[no-untyped-call]
 
     def _generate(
         self,
@@ -375,13 +379,13 @@ def build_chat_model(
     max_tokens: int,
     seed: int | None,
     keep_alive: int,
-) -> BaseChatModel:
+) -> LocalChatOllama:
     """Create a chat model for a parsed model name, without contacting Ollama.
 
     Thinking is turned off: a thinking model would otherwise spend ``max_tokens``
     on thinking and return an empty answer. Models without thinking ignore it.
     """
-    return _LocalChatOllama(
+    return LocalChatOllama(
         model=model,
         base_url=url,
         client_kwargs={"trust_env": not is_local(url)},
@@ -410,6 +414,10 @@ class OllamaEmbedder(Embeddings):
         self._client = make_client(url)
         self._context: int | None = None
         self._context_read = False
+
+    def close(self) -> None:
+        """Close the connections to Ollama."""
+        self._client.close()  # type: ignore[no-untyped-call]
 
     def context_length(self) -> int | None:
         """The context length Ollama reports for the model, if it reports one."""

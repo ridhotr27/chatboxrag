@@ -32,6 +32,8 @@ from chatboxrag.recommend import (
     KEEP_ALIVE,
     MAX_HISTORY_TURNS,
     MAX_TABLE_BYTES,
+    MAX_TABLE_SAMPLE_ROWS,
+    MAX_TABLE_TIMEOUT,
     MAX_TOKENS,
     METHOD_DEFAULTS,
     NUM_CTX,
@@ -40,6 +42,10 @@ from chatboxrag.recommend import (
     PARENT_CHUNKING,
     PROMPT_OVERHEAD,
     REWRITE_FOLLOWUPS,
+    TABLE_MAX_ROWS,
+    TABLE_ROWS_LIMIT,
+    TABLE_SAMPLE_ROWS,
+    TABLE_TIMEOUT,
     TEMPERATURE,
     TOP_K,
 )
@@ -88,6 +94,9 @@ class RAGConfig:
         rewrite_followups: Let the model rewrite a follow-up question so that search can
             understand it (one extra call); off searches for the previous question plus this one.
         max_table_bytes: ``add_table()`` refuses a bigger file.
+        table_sample_rows: Rows of each table the model sees when it writes SQL (0 to 20).
+        table_max_rows: Rows a table question returns at most (1 to 100,000).
+        table_timeout: Seconds one SQL query may run.
     """
 
     chunk_size: int | None = None
@@ -116,6 +125,9 @@ class RAGConfig:
     history_turns: int | None = None
     rewrite_followups: bool | None = None
     max_table_bytes: int | None = None
+    table_sample_rows: int | None = None
+    table_max_rows: int | None = None
+    table_timeout: float | None = None
 
     def __post_init__(self) -> None:
         """Reject values that can never work.
@@ -157,15 +169,27 @@ class RAGConfig:
             value = getattr(self, name)
             if value is not None and not isinstance(value, bool):
                 raise ConfigError(f"{name} must be True or False; got {value!r}.")
-        turns = self.history_turns
-        if turns is not None and (
-            isinstance(turns, bool)
-            or not isinstance(turns, int)
-            or not 0 <= turns <= MAX_HISTORY_TURNS
+        for name, low, high in (
+            ("history_turns", 0, MAX_HISTORY_TURNS),
+            ("table_sample_rows", 0, MAX_TABLE_SAMPLE_ROWS),
+            ("table_max_rows", 1, TABLE_ROWS_LIMIT),
+        ):
+            value = getattr(self, name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high
+            ):
+                raise ConfigError(
+                    f"{name} must be a whole number from {low} to {high}; got {value!r}."
+                )
+        seconds = self.table_timeout
+        if seconds is not None and (
+            isinstance(seconds, bool)
+            or not isinstance(seconds, int | float)
+            or not 0 < seconds <= MAX_TABLE_TIMEOUT
         ):
             raise ConfigError(
-                f"history_turns must be a whole number from 0 to {MAX_HISTORY_TURNS}; "
-                f"got {turns!r}."
+                f"table_timeout must be seconds, above 0 and at most {MAX_TABLE_TIMEOUT}; "
+                f"got {seconds!r}."
             )
         if self.llm_size_class is not None and self.llm_size_class not in get_args(SizeClass):
             classes = get_args(SizeClass)
@@ -272,6 +296,9 @@ class Settings:
     history_turns: int
     rewrite_followups: bool
     max_table_bytes: int
+    table_sample_rows: int
+    table_max_rows: int
+    table_timeout: float
 
 
 def resolve(config: RAGConfig) -> Settings:
@@ -299,6 +326,11 @@ def resolve(config: RAGConfig) -> Settings:
         max_table_bytes=(
             MAX_TABLE_BYTES if config.max_table_bytes is None else config.max_table_bytes
         ),
+        table_sample_rows=(
+            TABLE_SAMPLE_ROWS if config.table_sample_rows is None else config.table_sample_rows
+        ),
+        table_max_rows=TABLE_MAX_ROWS if config.table_max_rows is None else config.table_max_rows,
+        table_timeout=TABLE_TIMEOUT if config.table_timeout is None else config.table_timeout,
     )
 
 
@@ -411,6 +443,9 @@ def settings_values(settings: Settings, chunker_name: str) -> dict[str, Any]:
         "history_turns": settings.history_turns,
         "rewrite_followups": settings.rewrite_followups,
         "max_table_bytes": settings.max_table_bytes,
+        "table_sample_rows": settings.table_sample_rows,
+        "table_max_rows": settings.table_max_rows,
+        "table_timeout": settings.table_timeout,
     }
 
 
@@ -483,7 +518,7 @@ _GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     ("History", ("history", "history_turns", "rewrite_followups")),
-    ("Tables", ("max_table_bytes",)),
+    ("Tables", ("max_table_bytes", "table_sample_rows", "table_max_rows", "table_timeout")),
 )
 
 

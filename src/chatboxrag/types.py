@@ -55,12 +55,37 @@ class Answer:
         search_question: For a follow-up question, the text that was searched instead of the
             question: the model's rewrite, or the previous question plus this one. ``None``
             when the question itself was searched.
+        route: Where the answer came from and why; ``None`` when ``source`` was not given.
+        table: For an answer from tables, the SQL and its rows. ``sources`` is then empty.
     """
 
     text: str
     sources: list[Source]
     session_id: str | None = None
     search_question: str | None = None
+    route: "Route | None" = None
+    table: "TableResult | None" = None
+
+
+@dataclass(frozen=True)
+class TableResult:
+    """What a table question read from the tables.
+
+    Attributes:
+        tables: Names of the tables that were read.
+        sql: The statement that ran. A model wrote it: check it when the answer matters.
+        columns: Column names of the result.
+        rows: The rows, at most ``table_max_rows``. The values are untrusted.
+        truncated: Whether there were more rows.
+        attempts: 1, or 2 when the first SQL failed.
+    """
+
+    tables: list[str]
+    sql: str
+    columns: list[str]
+    rows: list[tuple[Any, ...]]
+    truncated: bool = False
+    attempts: int = 1
 
 
 @dataclass(frozen=True)
@@ -197,6 +222,8 @@ class AnswerStream:
         sources: The chunks given to the model, best first. Known before the first
             piece of text; empty when the model is not called.
         search_question: The text searched for a follow-up question, as in ``Answer``.
+        route: Where the answer comes from, as in ``Answer``.
+        table: For an answer from tables, the SQL and its rows; also known at once.
     """
 
     def __init__(
@@ -204,10 +231,14 @@ class AnswerStream:
         sources: Sequence[Source],
         pieces: Generator[str],
         search_question: str | None = None,
+        route: Route | None = None,
+        table: TableResult | None = None,
     ) -> None:
         """Wrap the pieces of a running answer."""
         self.sources = list(sources)
         self.search_question = search_question
+        self.route = route
+        self.table = table
         self._pieces = pieces
         self._used = False
 

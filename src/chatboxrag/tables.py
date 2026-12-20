@@ -69,6 +69,13 @@ _SAFE = {
     "autoload_known_extensions": "false",
     "allow_community_extensions": "false",
 }
+QUERY_MEMORY = "1 GB"
+_QUERY = {
+    "threads": "2",
+    "memory_limit": QUERY_MEMORY,
+    "temp_directory": "",  # nothing is written to disk
+    "python_enable_replacements": "false",  # a table name never means a Python variable
+}
 _CSV_OPTIONS = (
     "delim={delim}, skip={skip}, header=true, quote='\"', escape='\"', comment='', "
     "null_padding=false, ignore_errors=false, strict_mode=true, sample_size=-1"
@@ -118,6 +125,11 @@ def _extra(module: str) -> Any:
         ) from exc
 
 
+def load_duckdb() -> Any:
+    """The ``duckdb`` module, imported when it is first needed."""
+    return _extra("duckdb")
+
+
 def require_extra() -> None:
     """Raise ``ExtraNotInstalledError`` when DuckDB is missing."""
     _extra("duckdb")
@@ -147,12 +159,20 @@ def _openpyxl() -> Any:
 
 
 @contextlib.contextmanager
-def _connect(path: Path, *, read_only: bool = False, files: Sequence[Path] = ()) -> Generator[Any]:
-    """A locked-down connection that can touch its own file and ``files``, nothing else."""
+def _connect(
+    path: Path, *, read_only: bool = False, files: Sequence[Path] = (), query: bool = False
+) -> Generator[Any]:
+    """A locked-down connection that can touch its own file and ``files``, nothing else.
+
+    ``query``: for SQL written by a model. Read-only, with limits and without temporary files.
+    """
+    read_only = read_only or query
     duckdb = _extra("duckdb")
     config = dict(_SAFE)
     if not read_only:
         config["storage_compatibility_version"] = _STORAGE_VERSION
+    elif query:
+        config |= _QUERY
     elif not files:
         config["enable_external_access"] = "false"
     db = duckdb.connect(str(path), read_only=read_only, config=config)
@@ -161,7 +181,7 @@ def _connect(path: Path, *, read_only: bool = False, files: Sequence[Path] = ())
             # Works only with SET, and only before external access is switched off.
             db.execute(f"SET allowed_paths=[{', '.join(_text(str(f)) for f in files)}]")
             db.execute("SET enable_external_access=false")
-        elif not read_only:
+        elif query or not read_only:  # not as an option: temp_directory would be refused
             db.execute("SET enable_external_access=false")
         db.execute("SET enable_progress_bar=false")  # it would print
         db.execute("SET lock_configuration=true")
@@ -239,7 +259,8 @@ def _text(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _quote(name: str) -> str:
+def quote(name: str) -> str:
+    """An SQL name in double quotes."""
     return '"' + name.replace('"', '""') + '"'
 
 
@@ -258,6 +279,7 @@ class TableStore:
         self._cleanup: Callable[[], object] = lambda: None
         self._leftovers = False  # the working file may still hold data of dropped tables
         self._lock = threading.RLock()
+        self._querying = threading.Lock()
 
     @classmethod
     @_guarded
@@ -289,6 +311,39 @@ class TableStore:
     def records(self) -> list[TableRecord]:
         """Every table, sorted by name."""
         return [self._records[name] for name in self.names()]
+
+    # --- questions ---------------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def query_connection(self, *, wait: float) -> Generator[Any]:
+        """A read-only connection for SQL written by a model, which ``sql.py`` checks first.
+
+        One at a time: DuckDB shares the settings of connections to the same file. A query that
+        could not be stopped still holds it; after ``wait`` seconds that is an error.
+
+        Raises:
+            TableError: The file was moved or changed, or an earlier query is still running.
+        """
+        if not self._querying.acquire(timeout=wait):
+            raise TableError("an earlier table query is still running; try again later.")
+        try:
+            with self._lock:
+                if self._saved is not None:
+                    self._check_unchanged()
+                path = self._saved or self._working()
+            with _connect(path, query=True) as db:
+                yield db
+        finally:
+            self._querying.release()
+
+    @_guarded
+    def samples(self, count: int, *, wait: float) -> dict[str, list[tuple[Any, ...]]]:
+        """The first ``count`` rows of every table."""
+        with self.query_connection(wait=wait) as db:
+            return {
+                name: db.execute(f"SELECT * FROM {quote(name)} LIMIT {count:d}").fetchall()
+                for name in self.names()
+            }
 
     # --- changing ----------------------------------------------------------------------------
 
@@ -372,7 +427,7 @@ class TableStore:
                     f"there is already a table named {final!r}. Call remove_table({final!r}) "
                     "first, or pass another name=."
                 )
-            db.execute(f"ALTER TABLE {_quote(item.stage)} RENAME TO {_quote(final)}")
+            db.execute(f"ALTER TABLE {quote(item.stage)} RENAME TO {quote(final)}")
             records.append(
                 replace(item.record, info=replace(item.record.info, name=final, sheet=item.sheet))
             )
@@ -385,7 +440,7 @@ class TableStore:
             if name not in self._records:
                 return False
             with _connect(self._working()) as db:
-                db.execute(f"DROP TABLE {_quote(name)}")
+                db.execute(f"DROP TABLE {quote(name)}")
             del self._records[name]
             self._leftovers = True
             return True
@@ -409,7 +464,7 @@ class TableStore:
                 with _connect(fresh, files=[working, Path(f"{working}.wal")]) as db:
                     db.execute(f"ATTACH {_text(str(working))} AS old (READ_ONLY)")
                     for name in self.names():
-                        table = _quote(name)
+                        table = quote(name)
                         db.execute(f"CREATE TABLE {table} AS SELECT * FROM old.{table}")
                     db.execute("DETACH old")
                 os.replace(fresh, working)
@@ -440,7 +495,7 @@ class TableStore:
             with _connect(source, read_only=True, files=list(files.values())) as db:
                 for name, file in files.items():
                     db.execute(
-                        f"COPY {_quote(name)} TO {_text(str(file))} "
+                        f"COPY {quote(name)} TO {_text(str(file))} "
                         "(FORMAT parquet, COMPRESSION zstd, USE_TMP_FILE false)"
                     )
             return files
@@ -488,7 +543,7 @@ class TableStore:
                         info = record.info
                         # The limit holds even if the file lies about its number of rows.
                         db.execute(
-                            f"CREATE TABLE {_quote(stage)} AS SELECT * FROM "
+                            f"CREATE TABLE {quote(stage)} AS SELECT * FROM "
                             f"read_parquet({_text(str(path))}, hive_partitioning=false) "
                             f"LIMIT {info.n_rows + 1}"
                         )
@@ -514,9 +569,9 @@ class TableStore:
         with self._lock:
             with _connect(self._working()) as db, _transaction(db):
                 for item in staged:
-                    name = _quote(item.record.info.name)
+                    name = quote(item.record.info.name)
                     db.execute(f"DROP TABLE IF EXISTS {name}")
-                    db.execute(f"ALTER TABLE {_quote(item.stage)} RENAME TO {name}")
+                    db.execute(f"ALTER TABLE {quote(item.stage)} RENAME TO {name}")
             new = [i.record.info.name for i in staged if i.record.info.name not in self._records]
             self._records.update({item.record.info.name: item.record for item in staged})
             return new
@@ -527,7 +582,7 @@ class TableStore:
             return
         with self._lock, contextlib.suppress(Exception), _connect(self._working()) as db:
             for item in staged:
-                db.execute(f"DROP TABLE IF EXISTS {_quote(item.stage)}")
+                db.execute(f"DROP TABLE IF EXISTS {quote(item.stage)}")
 
     # --- files ------------------------------------------------------------------------------------
 
@@ -615,7 +670,7 @@ def _columns(db: Any, table: str) -> list[tuple[str, str]]:
 
 
 def _count(db: Any, table: str) -> int:
-    return int(db.execute(f"SELECT count(*) FROM {_quote(table)}").fetchone()[0])
+    return int(db.execute(f"SELECT count(*) FROM {quote(table)}").fetchone()[0])
 
 
 def _distinct_values(
@@ -627,9 +682,9 @@ def _distinct_values(
     for name, kind in columns:
         if kind != "VARCHAR":
             continue
-        column = _quote(name)
+        column = quote(name)
         rows = db.execute(
-            f"SELECT {column} FROM {_quote(table)} "
+            f"SELECT {column} FROM {quote(table)} "
             f"WHERE length({column}) BETWEEN 1 AND {VALUE_CHARS} "
             f"GROUP BY {column} ORDER BY count(*) DESC, {column} LIMIT {VALUES_PER_COLUMN}"
         ).fetchall()
@@ -756,10 +811,10 @@ def _finish(
         elif not COLUMN_TYPE.fullmatch(kind):
             value += "::VARCHAR"
             as_text.append(name)
-        parts.append(f"{value} AS {_quote(name)}")
+        parts.append(f"{value} AS {quote(name)}")
     aliases = ", ".join(f"c{number}" for number in range(len(found)))
     db.execute(
-        f"CREATE TABLE {_quote(stage)} AS SELECT {', '.join(parts)} FROM {source} AS s({aliases})"
+        f"CREATE TABLE {quote(stage)} AS SELECT {', '.join(parts)} FROM {source} AS s({aliases})"
     )
     if as_text:
         notes.append(
@@ -922,7 +977,7 @@ def _read_workbook(
             if made is None:
                 continue
             record = _finish(db, made[0], stage, made[1], info, notes)
-            db.execute(f"DROP TABLE {_quote(raw)}")
+            db.execute(f"DROP TABLE {quote(raw)}")
             loaded.append(_Loaded(stage, record, title))
             if formulas is not None:
                 missing = _unsaved_formulas(formulas[title], book[title])
@@ -959,7 +1014,7 @@ def _read_sheet(db: Any, sheet: Any, raw: str, file: str) -> tuple[str, list[obj
         if width > MAX_COLUMNS:
             raise TableError(f"{file} has more than {MAX_COLUMNS:,} columns in a sheet.")
         while len(kinds) < width:
-            db.execute(f"ALTER TABLE {_quote(raw)} ADD COLUMN c{len(kinds)} VARCHAR")
+            db.execute(f"ALTER TABLE {quote(raw)} ADD COLUMN c{len(kinds)} VARCHAR")
             kinds.append(set())
 
     def flush() -> None:
@@ -969,7 +1024,7 @@ def _read_sheet(db: Any, sheet: Any, raw: str, file: str) -> tuple[str, list[obj
                 map(list, itertools.zip_longest(*batch, [None] * len(kinds), fillvalue=None))
             )
             db.execute(
-                f"INSERT INTO {_quote(raw)} SELECT {places}", [column[:-1] for column in columns]
+                f"INSERT INTO {quote(raw)} SELECT {places}", [column[:-1] for column in columns]
             )
             batch.clear()
 
@@ -981,7 +1036,7 @@ def _read_sheet(db: Any, sheet: Any, raw: str, file: str) -> tuple[str, list[obj
             continue
         if header is None:
             header = row
-            db.execute(f"CREATE TABLE {_quote(raw)} (c0 VARCHAR)")
+            db.execute(f"CREATE TABLE {quote(raw)} (c0 VARCHAR)")
             kinds.append(set())
             grow(len(row))
             continue
@@ -1004,7 +1059,7 @@ def _read_sheet(db: Any, sheet: Any, raw: str, file: str) -> tuple[str, list[obj
     for number, found in enumerate(kinds):
         parts.append(f"c{number}::{_column_type(found)} AS c{number}")
     names = header + [None] * (len(kinds) - len(header))
-    return f"(SELECT {', '.join(parts)} FROM {_quote(raw)})", names
+    return f"(SELECT {', '.join(parts)} FROM {quote(raw)})", names
 
 
 def _cell(value: object) -> tuple[str, str | None]:

@@ -38,6 +38,21 @@ class TableError(ChatboxRAGError):
     """
 
 
+class QueryError(ChatboxRAGError):
+    """A table question gave no result: its SQL was refused, failed twice or took too long.
+
+    Attributes:
+        sql: The last SQL the model wrote. It can contain values from the tables.
+        error: What was wrong with it; also the message. It never quotes a cell.
+    """
+
+    def __init__(self, error: str, *, sql: str = "") -> None:
+        """Keep the SQL out of the message."""
+        super().__init__(error)
+        self.error = error
+        self.sql = sql
+
+
 class ExtraNotInstalledError(ChatboxRAGError, ImportError):
     """Tables need the optional ``[tables]`` extra, which is not installed."""
 

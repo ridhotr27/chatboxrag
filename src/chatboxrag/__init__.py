@@ -18,6 +18,7 @@ from chatboxrag.errors import (
     ModelNotInstalledError,
     OllamaUnreachableError,
     PDFNotFoundError,
+    QueryError,
     TableError,
 )
 from chatboxrag.loaders import Page
@@ -43,6 +44,7 @@ from chatboxrag.types import (
     SessionInfo,
     Source,
     TableInfo,
+    TableResult,
     TableSummary,
     Turn,
     TurnSource,
@@ -83,6 +85,7 @@ __all__ = [
     "Page",
     "PROMPT_PRESETS",
     "PDFNotFoundError",
+    "QueryError",
     "RAGConfig",
     "Recommendation",
     "Route",
@@ -91,6 +94,7 @@ __all__ = [
     "Source",
     "TableError",
     "TableInfo",
+    "TableResult",
     "TableSummary",
     "TextChunk",
     "Turn",

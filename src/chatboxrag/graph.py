@@ -1,5 +1,7 @@
 """LangGraph query flow: rewrite (follow-ups only), retrieve, route, generate, no_answer.
 
+A table question takes query_table and table_answer instead of retrieve and what follows it.
+
 The models are passed in through the LangChain interfaces, so this module knows
 nothing about Ollama. Run the graph only through ``answer_question`` or
 ``stream_answer``, which keep LangSmith tracing off.
@@ -7,7 +9,7 @@ nothing about Ollama. Run the graph only through ``answer_question`` or
 
 import logging
 import warnings
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from typing import Any, Literal, TypedDict, cast
 
 from langchain_core.embeddings import Embeddings
@@ -23,7 +25,9 @@ from chatboxrag.prompts import (
     check_rewrite,
     fallback_search,
     rewrite_prompt,
+    same_question,
 )
+from chatboxrag.sql import TableReply
 from chatboxrag.store import SearchHit, VectorStore
 from chatboxrag.types import Answer, AnswerStream, Source
 
@@ -31,6 +35,10 @@ logger = logging.getLogger(__name__)
 
 # Upper limit on children searched per question with parent_child.
 MAX_CANDIDATES = 100
+
+
+# Writes and runs the SQL for a question.
+AskTables = Callable[[str], TableReply]
 
 
 class _State(TypedDict):
@@ -41,6 +49,8 @@ class _State(TypedDict):
     history: list[tuple[str, str]]
     search_question: str | None
     sources: list[Source]
+    ask_tables: AskTables | None
+    table_reply: TableReply | None
     answer: Answer
 
 
@@ -150,8 +160,11 @@ def build_graph(
     graph state.
     """
 
-    def start(state: _State) -> Literal["rewrite", "retrieve"]:
-        return "rewrite" if state["history"] else "retrieve"
+    def start(state: _State) -> Literal["rewrite", "retrieve", "query_table"]:
+        return "rewrite" if state["history"] else find(state)
+
+    def find(state: _State) -> Literal["retrieve", "query_table"]:
+        return "query_table" if state["ask_tables"] else "retrieve"
 
     def rewrite(state: _State) -> dict[str, str]:
         question, history = state["question"], state["history"]
@@ -160,12 +173,16 @@ def build_graph(
             try:
                 reply = llm.invoke(rewrite_prompt(question, history))
                 text = check_rewrite(str(reply.text), question)
+                if text and not state["ask_tables"] and same_question(text, question):
+                    # The earlier question has the words that search needs. SQL is better off
+                    # with the question alone: the earlier one would add a second task.
+                    text = None
             except (OllamaUnreachableError, ModelNotInstalledError):
                 raise  # the answer would fail in the same way
             except Exception as error:  # noqa: BLE001  # a ready model object can raise anything
                 logger.info("rewriting the question failed (%s)", type(error).__name__)
             if text is None:
-                logger.info("no usable rewrite: searching for the previous question plus this one")
+                logger.info("no usable rewrite: using the previous question plus this one")
         return {"search_question": text or fallback_search(question, history)}
 
     def retrieve(state: _State) -> dict[str, list[Source]]:
@@ -192,13 +209,34 @@ def build_graph(
     def no_answer(state: _State) -> dict[str, Answer]:
         return {"answer": Answer(NO_ANSWER_TEXT, [], search_question=state["search_question"])}
 
+    def query_table(state: _State) -> dict[str, TableReply]:
+        ask_tables = state["ask_tables"]
+        assert ask_tables is not None
+        return {"table_reply": ask_tables(state["search_question"] or state["question"])}
+
+    def table_answer(state: _State) -> dict[str, Answer]:
+        reply = state["table_reply"]
+        assert reply is not None
+        text = reply.text
+        if text is None:
+            text = str(llm.invoke(reply.prompt(state["rules"])).text).strip()
+            if not text:
+                warn_empty_answer()
+        return {
+            "answer": Answer(text, [], search_question=state["search_question"], table=reply.result)
+        }
+
     builder = StateGraph(_State)
     builder.add_node("rewrite", rewrite)
     builder.add_node("retrieve", retrieve)
     builder.add_node("generate", generate)
     builder.add_node("no_answer", no_answer)
+    builder.add_node("query_table", query_table)
+    builder.add_node("table_answer", table_answer)
     builder.add_conditional_edges(START, start)
-    builder.add_edge("rewrite", "retrieve")
+    builder.add_conditional_edges("rewrite", find)
+    builder.add_edge("query_table", "table_answer")
+    builder.add_edge("table_answer", END)
     builder.add_conditional_edges("retrieve", route)
     builder.add_edge("generate", END)
     builder.add_edge("no_answer", END)
@@ -213,6 +251,7 @@ def answer_question(
     rules: Sequence[str] = (),
     template: str | None = None,
     history: Sequence[tuple[str, str]] = (),
+    ask_tables: AskTables | None = None,
 ) -> Answer:
     """Run the graph for one question, with LangSmith tracing disabled.
 
@@ -223,10 +262,11 @@ def answer_question(
         rules: Validated prompt rules, in order.
         template: A checked custom template; ``None`` uses the built-in prompt.
         history: Earlier questions and answers, oldest first (``prompts.history_pairs``).
+        ask_tables: Answer from the tables with this; ``files`` and ``template`` are not used.
     """
     # Applies to this call only; the user's environment and own tracing are untouched.
     with tracing_context(enabled=False):
-        result = graph.invoke(_initial_state(question, files, rules, template, history))
+        result = graph.invoke(_initial_state(question, files, rules, template, history, ask_tables))
     answer: Answer = result["answer"]
     return answer
 
@@ -239,28 +279,36 @@ def stream_answer(
     rules: Sequence[str] = (),
     template: str | None = None,
     history: Sequence[tuple[str, str]] = (),
+    ask_tables: AskTables | None = None,
 ) -> AnswerStream:
     """Like ``answer_question``, but return the answer text piece by piece.
 
-    The rewrite and retrieval happen during this call, so their errors are raised here and
-    the sources are known immediately. The model runs while the stream is iterated.
+    The rewrite, retrieval and SQL happen during this call, so their errors are raised here and
+    the sources or the table result are known immediately. The model runs while the stream is
+    iterated.
     """
     events = cast(
         "Generator[tuple[str, Any]]",
         graph.stream(
-            _initial_state(question, files, rules, template, history),
+            _initial_state(question, files, rules, template, history, ask_tables),
             stream_mode=["messages", "updates"],
         ),
     )
     with tracing_context(enabled=False):
-        # Events of the rewrite node come first (its text is not for the user).
+        # Events of the rewrite and of writing the SQL come first (their text is not for the user).
         search_question = None
+        found = "query_table" if ask_tables else "retrieve"
         mode, update = next(events)
-        while mode != "updates" or "retrieve" not in update:
+        while mode != "updates" or found not in update:
             if mode == "updates" and "rewrite" in update:
                 search_question = update["rewrite"]["search_question"]
             mode, update = next(events)
-    return AnswerStream(update["retrieve"]["sources"], _text_pieces(events), search_question)
+    if ask_tables:
+        reply: TableReply = update[found]["table_reply"]
+        return AnswerStream(
+            [], _text_pieces(events, reply.text), search_question, table=reply.result
+        )
+    return AnswerStream(update[found]["sources"], _text_pieces(events), search_question)
 
 
 def _initial_state(
@@ -269,6 +317,7 @@ def _initial_state(
     rules: Sequence[str],
     template: str | None,
     history: Sequence[tuple[str, str]],
+    ask_tables: AskTables | None,
 ) -> _State:
     return {
         "question": question,
@@ -278,12 +327,17 @@ def _initial_state(
         "history": list(history),
         "search_question": None,
         "sources": [],
+        "ask_tables": ask_tables,
+        "table_reply": None,
         "answer": Answer(text="", sources=[]),
     }
 
 
-def _text_pieces(events: Generator[tuple[str, Any]]) -> Generator[str]:
-    """Turn graph events into answer text, trimmed the same way as ``ask``."""
+def _text_pieces(events: Generator[tuple[str, Any]], fixed: str | None = None) -> Generator[str]:
+    """Turn graph events into answer text, trimmed the same way as ``ask``.
+
+    ``fixed``: the text of a table answer that no model writes.
+    """
     started = False
     held_back = ""  # trailing whitespace, only emitted if more text follows
     try:
@@ -298,11 +352,13 @@ def _text_pieces(events: Generator[tuple[str, Any]]) -> Generator[str]:
             mode, payload = event
             if mode == "messages":
                 message, metadata = payload
-                if metadata.get("langgraph_node") != "generate":
+                if metadata.get("langgraph_node") not in ("generate", "table_answer"):
                     continue
                 piece = str(message.text)
             elif "no_answer" in payload:
                 piece = payload["no_answer"]["answer"].text
+            elif "table_answer" in payload and fixed is not None:
+                piece = fixed
             else:
                 continue
 
