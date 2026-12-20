@@ -22,7 +22,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from chatboxrag.errors import ConfigError, did_you_mean
 from chatboxrag.loaders import LoadedPDF, Page
 
-# The fallbacks live in the table in recommend.py (SPEC §6); the names are kept here.
+# The fallbacks live in the table in recommend.py; the names are kept here.
 from chatboxrag.recommend import (  # noqa: F401  (re-exported for config.py and tests)
     CHILD_OVERLAP,
     CHILD_SIZE,
@@ -55,7 +55,7 @@ CHUNK_SETTING_NAMES = (
     "parent_chunking",
 )
 
-# Layout fallback for paragraph detection (SPEC §6, "Chunking methods").
+# Layout fallback for paragraph detection.
 _LINE_PERCENTILE = 0.75
 _SHORT_LINE_RATIO = 0.7
 _END_PUNCTUATION = ".!?:"

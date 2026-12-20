@@ -5,7 +5,7 @@ This module has two jobs that share their numbers:
 * the **table** below holds every default and every recommendation constant, so a later
   evaluation can change them in one place (``chunking.py`` and ``config.py`` import their
   fallbacks from here);
-* ``recommend_settings`` applies the formula of SPEC §7 to plain values. It needs no model
+* ``recommend_settings`` applies the recommendation formula to plain values. It needs no model
   and imports nothing from the rest of the package except the result types.
 """
 
@@ -19,7 +19,7 @@ from chatboxrag.types import Recommendation, SizeClass
 # THE TABLE: every default and recommended number. Change them here and nowhere else.
 # ======================================================================================
 
-# --- fallbacks: what you get when a setting is not set (SPEC §6) -------------------------
+# --- fallbacks: what you get when a setting is not set -------------------------
 CHUNK_SIZE = 800  # characters; recursive, paragraph, paragraph_group, custom methods
 MAX_DEFAULT_OVERLAP = 80  # overlap fallback is about 10% of chunk_size, at most this
 MIN_CHUNK_CHARS = 200
@@ -31,6 +31,19 @@ TEMPERATURE = 0.0
 NUM_CTX = 4096
 MAX_TOKENS = 256
 KEEP_ALIVE = 1800  # seconds
+HISTORY = False  # questions and answers are stored only when the user asks for it
+HISTORY_TURNS = 3  # earlier turns the model sees
+MAX_HISTORY_TURNS = 20
+REWRITE_FOLLOWUPS = True
+HISTORY_QUESTION_CHARS = 500  # an earlier question is cut at this length in prompts
+MAX_TABLE_BYTES = 1 << 30  # 1 GiB: a bigger table file is refused
+TABLE_SAMPLE_ROWS = 3  # sample rows per table in the SQL prompt
+MAX_TABLE_SAMPLE_ROWS = 20
+TABLE_MAX_ROWS = 1_000  # rows returned for a table question
+TABLE_ROWS_LIMIT = 100_000  # the most table_max_rows may be
+TABLE_TIMEOUT = 10  # seconds one SQL query may run
+MAX_TABLE_TIMEOUT = 86_400
+TABLE_WARN_BYTES = 100_000_000  # a table file above this size gives a warning
 
 # parent_child (slice 8: 7e measured 2000/400/top_k 2 as clearly worst, 800/300/top_k 4 best)
 PARENT_CHUNK_SIZE = 800  # the parent; children are what is embedded
@@ -39,7 +52,7 @@ CHILD_SIZE = 300  # child fallback is min(CHILD_SIZE, chunk_size // 2)
 CHILD_OVERLAP = 40  # child overlap fallback is about 10% of child_size, at most this
 PARENT_CHUNKING = "recursive"
 
-# --- the formula of SPEC §7 ------------------------------------------------------------
+# --- the recommendation formula ------------------------------------------------------------
 FACTUAL_TOKENS = 200  # chunk size for factual questions, in tokens
 ANALYTICAL_TOKENS = 800  # chunk size for analytical questions, in tokens
 EMBEDDING_FRACTION = 0.8  # share of the embedding model's context one chunk may use
@@ -105,7 +118,7 @@ def recommend_settings(
     scanned_ratio: float = 0.0,
     current: Mapping[str, object] | None = None,
 ) -> Recommendation:
-    """Apply the Layer 1 formula (SPEC §7) to plain values.
+    """Apply the Layer 1 formula to plain values.
 
     Args:
         query_style: ``"factual"`` or ``"analytical"``.

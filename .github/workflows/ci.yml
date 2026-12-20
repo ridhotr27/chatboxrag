@@ -10,11 +10,17 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python-version: ["3.11", "3.12", "3.13"]
+        include:
+          - os: windows-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -30,6 +36,46 @@ jobs:
         run: ruff format --check .
       - name: Types
         run: mypy src
+      - name: Tests
+        run: pytest -m "not ollama"
+
+  tables:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install with the tables extra
+        run: pip install --prefer-binary -e ".[dev,tables]"
+      - name: Types
+        run: mypy src
+      - name: Tests
+        run: pytest -m "not ollama"
+      - name: Add, save and load a table
+        shell: python
+        run: |
+          from pathlib import Path
+          from langchain_core.embeddings import DeterministicFakeEmbedding
+          from langchain_core.language_models import FakeListChatModel
+          from chatboxrag import ChatboxRAG
+
+          models = {
+              "llm": FakeListChatModel(responses=["ok"]),
+              "embeddings": DeterministicFakeEmbedding(size=8),
+          }
+          Path("t.csv").write_text("id,city\n1,Rome\n2,Oslo\n")
+          with ChatboxRAG(**models) as rag:
+              added = rag.add_table("t.csv")
+              rag.save("saved")
+              rag.export("t.rag", include_tables=True)
+          with ChatboxRAG.load("saved", **models) as rag:
+              assert rag.table_info() == added
+          with ChatboxRAG(**models) as rag:
+              rag.import_file("t.rag")
+              assert rag.table_info() == added
 
   package:
     runs-on: ubuntu-latest

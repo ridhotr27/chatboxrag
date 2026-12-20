@@ -3,9 +3,12 @@
 import statistics
 from collections.abc import Generator, Iterator, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Literal
 
 SizeClass = Literal["tiny", "small", "medium", "large"]
+RouteSource = Literal["documents", "table"]
+RouteDecision = Literal["forced", "no_tables", "no_documents", "rules", "llm", "guess"]
 # Two configurations this close (in questions) may differ only by chance.
 NEAR_TIE_QUESTIONS = 2
 
@@ -47,10 +50,149 @@ class Answer:
         text: The model's reply, or the fixed "I don't know" sentence.
         sources: The chunks the model was given, best first. Empty when the model
             was not called. They are not proof that the reply is correct.
+        session_id: The conversation this turn was stored in; ``None`` when it was not
+            stored (history is off, or storing failed).
+        search_question: For a follow-up question, the text that was searched instead of the
+            question: the model's rewrite, or the previous question plus this one. ``None``
+            when the question itself was searched.
+        route: Where the answer came from and why; ``None`` when ``source`` was not given.
+        table: For an answer from tables, the SQL and its rows. ``sources`` is then empty.
     """
 
     text: str
     sources: list[Source]
+    session_id: str | None = None
+    search_question: str | None = None
+    route: "Route | None" = None
+    table: "TableResult | None" = None
+
+
+@dataclass(frozen=True)
+class TableResult:
+    """What a table question read from the tables.
+
+    Attributes:
+        tables: Names of the tables that were read.
+        sql: The statement that ran. A model wrote it: check it when the answer matters.
+        columns: Column names of the result.
+        rows: The rows, at most ``table_max_rows``. The values are untrusted.
+        truncated: Whether there were more rows.
+        attempts: 1, or 2 when the first SQL failed.
+    """
+
+    tables: list[str]
+    sql: str
+    columns: list[str]
+    rows: list[tuple[Any, ...]]
+    truncated: bool = False
+    attempts: int = 1
+
+
+@dataclass(frozen=True)
+class Route:
+    """Where an answer came from, and why.
+
+    Attributes:
+        source: ``"documents"`` or ``"table"``.
+        decided_by: What made the choice.
+        reason: One sentence explaining it.
+    """
+
+    source: RouteSource
+    decided_by: RouteDecision
+    reason: str
+
+    @property
+    def guessed(self) -> bool:
+        """Whether nothing could decide, so documents were used as a guess."""
+        return self.decided_by == "guess"
+
+
+@dataclass(frozen=True)
+class TurnSource:
+    """A place in a document that an earlier answer was based on."""
+
+    file: str
+    page: int
+    page_end: int
+
+
+@dataclass(frozen=True)
+class Turn:
+    """One stored question and answer.
+
+    Attributes:
+        session_id: The conversation it belongs to.
+        turn: Its number in the conversation, from 1.
+        question: The question as asked.
+        answer: The answer given.
+        asked_at: When it was asked (UTC).
+        sources: The file and pages of the chunks the model was given.
+        llm: Name of the model that answered.
+        route: Where the answer came from; ``None`` when that was not recorded.
+        sql: The SQL that ran, for an answer from a table.
+    """
+
+    session_id: str
+    turn: int
+    question: str
+    answer: str
+    asked_at: datetime
+    sources: list[TurnSource]
+    llm: str
+    route: Route | None = None
+    sql: str | None = None
+
+
+@dataclass(frozen=True)
+class TableInfo:
+    """One stored table.
+
+    Attributes:
+        name: Its name in the index.
+        file: Name of the file it was read from.
+        sheet: The sheet of the workbook; ``None`` for other files.
+        file_hash: SHA-256 of that file.
+        n_rows: Number of rows, without the header.
+        columns: Name and DuckDB type of each column.
+        size_bytes: Size of the source file.
+    """
+
+    name: str
+    file: str
+    sheet: str | None
+    file_hash: str
+    n_rows: int
+    columns: list[tuple[str, str]]
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class TableSummary:
+    """One table in a saved folder or ``.rag`` file."""
+
+    name: str
+    n_rows: int
+    columns: list[tuple[str, str]]
+
+
+@dataclass(frozen=True)
+class SessionInfo:
+    """One conversation in the history.
+
+    Attributes:
+        id: Pass it as ``session_id`` to continue the conversation.
+        started_at: When it was started (UTC).
+        last_at: When its last question was asked (UTC).
+        n_turns: Number of stored turns.
+        first_question: The first question, shortened; empty without turns.
+    """
+
+    id: str
+    started_at: datetime
+    last_at: datetime
+    n_turns: int
+    first_question: str
 
 
 @dataclass(frozen=True)
@@ -79,11 +221,24 @@ class AnswerStream:
     Attributes:
         sources: The chunks given to the model, best first. Known before the first
             piece of text; empty when the model is not called.
+        search_question: The text searched for a follow-up question, as in ``Answer``.
+        route: Where the answer comes from, as in ``Answer``.
+        table: For an answer from tables, the SQL and its rows; also known at once.
     """
 
-    def __init__(self, sources: Sequence[Source], pieces: Generator[str]) -> None:
+    def __init__(
+        self,
+        sources: Sequence[Source],
+        pieces: Generator[str],
+        search_question: str | None = None,
+        route: Route | None = None,
+        table: TableResult | None = None,
+    ) -> None:
         """Wrap the pieces of a running answer."""
         self.sources = list(sources)
+        self.search_question = search_question
+        self.route = route
+        self.table = table
         self._pieces = pieces
         self._used = False
 
@@ -296,6 +451,10 @@ class IndexSummary:
         prompt_template: The custom template, if included.
         has_settings: Whether settings are included.
         settings: The settings in the file (never a ``base_url``), if included.
+        has_history: Whether the folder holds a chat history.
+        n_sessions: Conversations in it.
+        n_turns: Stored questions in it.
+        tables: The tables in it, with their columns.
     """
 
     path: str
@@ -317,6 +476,10 @@ class IndexSummary:
     prompt_template: str | None = None
     has_settings: bool = False
     settings: dict[str, Any] | None = None
+    has_history: bool = False
+    n_sessions: int = 0
+    n_turns: int = 0
+    tables: list[TableSummary] = field(default_factory=list)
 
     def __str__(self) -> str:
         """Readable text without any document text."""
@@ -340,6 +503,12 @@ class IndexSummary:
                 f"    - {_show(doc.file, 120)}  {doc.file_hash[:12]}  "
                 f"{doc.n_pages}/{doc.page_count} pages, {doc.n_chunks} chunks{parents}"
             )
+        for table in self.tables:
+            shown = ", ".join(name for name, _ in table.columns)
+            lines.append(
+                f"  table {_show(table.name)}: {table.n_rows:,} rows, "
+                f"{len(table.columns)} columns ({_show(shown, 200)})"
+            )
         if self.has_prompts:
             lines.append(f"  prompt rules: {len(self.prompt_rules)}")
             lines += [f"    {i}. {_show(rule)}" for i, rule in enumerate(self.prompt_rules, 1)]
@@ -355,6 +524,8 @@ class IndexSummary:
             )
         else:
             lines.append("  settings: not included")
+        if self.has_history:
+            lines.append(f"  chat history: {self.n_sessions} session(s), {self.n_turns} turn(s)")
         return "\n".join(lines)
 
 

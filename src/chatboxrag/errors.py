@@ -24,6 +24,39 @@ class EmbeddingMismatchError(ChatboxRAGError):
     """Stored embeddings were made with a different embedding model."""
 
 
+class HistoryError(ChatboxRAGError):
+    """The chat history is damaged, foreign, made by a newer version, or busy.
+
+    The message names the file and the problem, never a question or an answer.
+    """
+
+
+class TableError(ChatboxRAGError):
+    """A table file cannot be read, is too big, or a stored table file is damaged or hostile.
+
+    The message names the file, table, column or line, never the value of a cell.
+    """
+
+
+class QueryError(ChatboxRAGError):
+    """A table question gave no result: its SQL was refused, failed twice or took too long.
+
+    Attributes:
+        sql: The last SQL the model wrote. It can contain values from the tables.
+        error: What was wrong with it; also the message. It never quotes a cell.
+    """
+
+    def __init__(self, error: str, *, sql: str = "") -> None:
+        """Keep the SQL out of the message."""
+        super().__init__(error)
+        self.error = error
+        self.sql = sql
+
+
+class ExtraNotInstalledError(ChatboxRAGError, ImportError):
+    """Tables need the optional ``[tables]`` extra, which is not installed."""
+
+
 class IndexFormatError(ChatboxRAGError):
     """A saved index folder or ``.rag`` file is damaged, hostile, too big or not understood.
 

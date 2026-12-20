@@ -1,0 +1,2 @@
+# Changing line endings inside a PDF would change its hash, which the tests check
+*.pdf binary

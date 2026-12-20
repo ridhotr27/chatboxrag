@@ -241,7 +241,7 @@ class ChromaStore:
     """In-memory Chroma implementation of ``VectorStore`` using cosine distance.
 
     Only embedded chunks go into Chroma. Parents of ``parent_child`` are plain text
-    in a dict keyed by parent ID (saved as ``parents.jsonl``, SPEC §11).
+    in a dict keyed by parent ID (saved as ``parents.jsonl``).
     """
 
     def __init__(self) -> None:
@@ -253,11 +253,11 @@ class ChromaStore:
             configuration={"hnsw": {"space": "cosine"}},
             embedding_function=None,
         )
-        # Index metadata; written to index.json once save() exists (SPEC §11).
+        # Index metadata; written to index.json once save() exists.
         self._chunking: dict[str, Any] | None = None
         self._embedding_model: str | None = None
         self._parents: dict[str, ParentRecord] = {}
-        # Cleaned pages per document hash, for reindex() (SPEC §10); kept as loaded.
+        # Cleaned pages per document hash, for reindex(); kept as loaded.
         self._pages: dict[str, LoadedPDF] = {}
 
     def add(

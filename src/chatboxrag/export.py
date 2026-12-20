@@ -1,31 +1,43 @@
-""".rag files (SPEC §12): one zip file holding an index, written atomically, read as untrusted.
+""".rag files: one zip file holding an index, written atomically, read as untrusted.
 
 A ``.rag`` file is a zip with the members of the plain-file format (``formats.py``) and a
 ``manifest.json``. It contains the document text in plain form: treat it like the documents.
 
-Reading never extracts anything to disk: members are streamed into memory after the name,
-type, size and compression ratio of every entry were checked against ``Limits``. Names that
-are paths, links, directories, encrypted entries, unusual compression, duplicates and unknown
-members are refused. Checksums detect damage and edits to a single member; the file is not
-signed, so a rewritten manifest (with matching checksums) is not detected.
+Reading extracts nothing to disk, except tables: DuckDB needs a file, so their checked bytes go to
+a private temporary folder under names chosen here. Other members are streamed into memory after
+the name, type, size and compression ratio of every entry were checked against ``Limits``. Names
+that are paths (other than ``tables/<name>.parquet``), links, directories, encrypted entries,
+unusual compression, duplicates and unknown members are refused. Checksums detect damage and edits
+to a single member; the file is not signed, so a rewritten manifest (with matching checksums) is
+not detected.
 """
 
 import errno
 import json
 import os
+import shutil
 import stat
 import tempfile
 import zipfile
+from collections.abc import Mapping
 from pathlib import Path
 from types import TracebackType
 from typing import BinaryIO
 
 from chatboxrag import formats
 from chatboxrag.errors import ConfigError, IndexExistsError, IndexFormatError
-from chatboxrag.formats import FORMAT_NAME, ZIP_META, IndexData, Limits
+from chatboxrag.formats import (
+    FORMAT_NAME,
+    HISTORY_LINES,
+    TABLE_MEMBER,
+    TABLES_JSON,
+    ZIP_META,
+    IndexData,
+    Limits,
+)
 from chatboxrag.types import IndexSummary
 
-MAX_ENTRIES = 16  # a valid file has at most 7 members
+MAX_ENTRIES = 120  # a valid file has at most 9 members and 100 tables
 # What a file system without hard links answers to os.link().
 _NO_HARD_LINKS = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS}
 
@@ -57,7 +69,7 @@ class ZipSource:
     @staticmethod
     def _vet(info: zipfile.ZipInfo) -> None:
         name = info.filename
-        if (
+        if not TABLE_MEMBER.fullmatch(name) and (
             not name
             or name.startswith(("/", "\\"))
             or any(part in name for part in ("..", "/", "\\", ":", "\0"))
@@ -150,9 +162,18 @@ def write_rag(target: str | Path, data: IndexData, overwrite: bool = False) -> N
             with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
                 for member, payload in formats.encode(data, ZIP_META):
                     info = zipfile.ZipInfo(member, date_time=(1980, 1, 1, 0, 0, 0))
-                    info.compress_type = zipfile.ZIP_DEFLATED
+                    # A chat that repeats itself can pack better than the ratio limit allows
+                    # (formats.py), and a file we write must be readable: store it unpacked.
+                    # Parquet files are packed already.
+                    stored = member in (HISTORY_LINES, TABLES_JSON) or isinstance(payload, Path)
+                    info.compress_type = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
                     info.external_attr = (stat.S_IFREG | 0o600) << 16
-                    archive.writestr(info, payload, compresslevel=6)
+                    if isinstance(payload, Path):
+                        info.file_size = payload.stat().st_size
+                        with open(payload, "rb") as data_in, archive.open(info, "w") as out:
+                            shutil.copyfileobj(data_in, out, 1 << 20)
+                    else:
+                        archive.writestr(info, payload, compresslevel=6)
             stream.flush()
             os.fsync(stream.fileno())
         if exists:
@@ -185,6 +206,33 @@ def read_rag(path: str | Path, limits: Limits) -> IndexData:
     """
     with ZipSource(Path(path)) as source:
         return formats.decode(source, limits, ZIP_META)
+
+
+def extract_tables(
+    path: str | Path, members: Mapping[str, tuple[str, int]], folder: Path
+) -> dict[str, Path]:
+    """Copy table members to private files, because DuckDB cannot read them from memory.
+
+    ``members`` is ``IndexData.table_members`` of the same file. The files get names chosen
+    here, and the checksum is compared again in case the ``.rag`` was changed since.
+
+    Returns:
+        The path of each file by table name.
+    """
+    files = {}
+    with ZipSource(Path(path)) as source:
+        for number, (member, entry) in enumerate(members.items()):
+            match = TABLE_MEMBER.fullmatch(member)
+            if match is None or member not in source.names() or source.size(member) != entry[1]:
+                raise IndexFormatError("the file was changed while it was read.")
+            target = folder / f"{number}.parquet"
+            with source.open(member) as stream, open(target, "wb") as out:
+                shutil.copyfileobj(stream, out, 1 << 20)
+            with open(target, "rb") as written:
+                if formats.file_digest(written) != entry:
+                    raise IndexFormatError("the file was changed while it was read.")
+            files[match[1]] = target
+    return files
 
 
 def inspect_rag(path: str | Path, limits: Limits) -> IndexSummary:

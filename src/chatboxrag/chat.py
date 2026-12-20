@@ -5,7 +5,9 @@ import logging
 import math
 import statistics
 import sys
+import tempfile
 import time
+import uuid
 import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -40,8 +42,10 @@ from chatboxrag.errors import (
     ChatboxRAGError,
     ConfigError,
     EmbeddingMismatchError,
+    HistoryError,
     ModelError,
     ModelNotInstalledError,
+    TableError,
     did_you_mean,
 )
 from chatboxrag.evaluate import (
@@ -56,15 +60,17 @@ from chatboxrag.evaluate import (
     set_values,
     unique_labels,
 )
-from chatboxrag.export import read_rag, write_rag
-from chatboxrag.formats import IndexData, make_limits, select_documents
+from chatboxrag.export import extract_tables, read_rag, write_rag
+from chatboxrag.formats import TABLES_DB, IndexData, make_limits, select_documents
 from chatboxrag.graph import (
+    AskTables,
     answer_question,
     build_graph,
     retrieve_sources,
     select_sources,
     stream_answer,
 )
+from chatboxrag.history import HISTORY_FILE, HistoryStore, ImportedHistory, record_stream
 from chatboxrag.ingest import (
     Progress,
     StderrCompareProgress,
@@ -78,6 +84,7 @@ from chatboxrag.loaders import find_pdfs, load_pdf
 from chatboxrag.models import (
     DEFAULT_EMBEDDINGS,
     DEFAULT_LLM,
+    LocalChatOllama,
     ModelChecker,
     OllamaEmbedder,
     build_chat_model,
@@ -94,13 +101,17 @@ from chatboxrag.persist import read_folder, write_folder
 from chatboxrag.prompts import (
     build_prompt,
     check_template,
+    fallback_search,
+    history_pairs,
     normalize_rules,
     preset_rules,
     validate_rule,
     warn_if_large,
 )
 from chatboxrag.recommend import detect_language, recommend_settings
+from chatboxrag.sql import TableReply, answer_table
 from chatboxrag.store import ChromaStore, plan_add
+from chatboxrag.tables import TableRecord, TableStore, extra_installed, require_extra
 from chatboxrag.types import (
     AddResult,
     Answer,
@@ -111,8 +122,13 @@ from chatboxrag.types import (
     DocumentSummary,
     EvalReport,
     Recommendation,
+    Route,
+    SessionInfo,
     SizeClass,
     Source,
+    TableInfo,
+    Turn,
+    TurnSource,
 )
 
 logger = logging.getLogger(__name__)
@@ -127,6 +143,13 @@ _SIZE_SETTINGS = ("chunking", "chunk_size", "child_size", "parent_chunking")
 JUDGE_MAX_TOKENS = 80
 # Text sample used to guess the language, in characters.
 _LANGUAGE_SAMPLE = 20_000
+
+
+class _Closed:
+    """Takes the place of the index and history of a closed object."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise ConfigError("this ChatboxRAG was closed with close(); create or load a new one.")
 
 
 def _shorten(text: str, limit: int = 80) -> str:
@@ -214,8 +237,10 @@ class ChatboxRAG:
             warn_if_remote(url)
         self._warn_ignored(config, llm_name, embeddings_name)
 
+        # Models made here, also replaced ones: a stream may still use them. close() closes them.
+        self._opened: list[LocalChatOllama | OllamaEmbedder] = []
         if isinstance(llm, str):
-            llm = build_chat_model(
+            llm = self._open_llm(
                 parse_model_name(llm),
                 url,
                 temperature=self._settings.temperature,
@@ -225,7 +250,7 @@ class ChatboxRAG:
                 keep_alive=self._settings.keep_alive,
             )
         if isinstance(embeddings, str):
-            embeddings = OllamaEmbedder(
+            embeddings = self._open_embedder(
                 parse_model_name(embeddings), url, self._settings.keep_alive
             )
         self._llm: BaseChatModel = llm
@@ -252,12 +277,55 @@ class ChatboxRAG:
         self._store.set_chunking_info(chunking_info(self._chunker))
         self._store.set_embedding_model(self._embeddings_label)
         self._graph = self._build_graph()
+        self._history = HistoryStore()
+        self._tables = TableStore()
+        self._session_id: str | None = None  # the current conversation, once there is one
         self._rules: list[str] = []
         self._template = self._settings.prompt_template
         if self._template is not None:
             warn_if_large(self._rules, self._template, self._settings.num_ctx)
         self._checker.warn_problems()
         self._check_chunk_size()
+
+    def close(self) -> None:
+        """Release the index, the history and the tables. Afterwards the object cannot be used.
+
+        The connections to Ollama are closed too, except those of model objects you passed in.
+        What was not saved is lost. Safe to call twice. A ``with`` block
+        does this at its end: ``with ChatboxRAG() as rag: ...``.
+        """
+        if isinstance(self._store, _Closed):
+            return
+        closed: Any = _Closed()
+        store, self._store = self._store, closed
+        history, self._history = self._history, closed
+        tables, self._tables = self._tables, closed
+        self._graph = closed
+        history.close()
+        tables.close()
+        store.close()
+        for model in self._opened:
+            model.close()
+
+    def _open_llm(self, name: str, url: str, **options: Any) -> BaseChatModel:
+        """A chat model in Ollama that ``close()`` disconnects."""
+        model = build_chat_model(name, url, **options)
+        self._opened.append(model)
+        return model
+
+    def _open_embedder(self, name: str, url: str, keep_alive: int) -> OllamaEmbedder:
+        """An embedding model in Ollama that ``close()`` disconnects."""
+        model = OllamaEmbedder(name, url, keep_alive)
+        self._opened.append(model)
+        return model
+
+    def __enter__(self) -> "ChatboxRAG":
+        """Return the object itself; the ``with`` block closes it."""
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        """Close the object."""
+        self.close()
 
     def check(self) -> CheckResult:
         """Report whether Ollama is reachable and both models are installed."""
@@ -355,74 +423,214 @@ class ChatboxRAG:
         question: str,
         files: str | Sequence[str] | None = None,
         prompts: str | Sequence[str] | None = None,
+        *,
+        source: str = "auto",
+        session_id: str | None = None,
+        use_history: bool | None = None,
     ) -> Answer:
-        """Answer a question from the indexed documents.
+        """Answer a question from the indexed documents, or from the tables.
+
+        With ``history=True`` the question and answer are stored, and the model sees the last
+        ``history_turns`` turns of the conversation. A follow-up question is first rewritten so
+        that search can understand it (``rewrite_followups``); ``Answer.search_question`` is the
+        text that was searched. If the history cannot be read or written, the question is still
+        answered, with a warning.
+
+        With ``source="table"`` the model writes one SQL query over the tables. It is checked and
+        run read-only, and the model puts the rows into words; no rows or a single value need no
+        model for that. ``Answer.table`` has the SQL and the rows. Models under about 3B often
+        write wrong SQL, so read it when the answer matters.
 
         Args:
-            question: The question. Each call is independent (no chat history).
-            files: Only use these file names.
-            prompts: Extra rules for this call only, added after the stored rules.
+            question: The question.
+            files: Only use these file names (documents only).
+            prompts: Extra rules for this call only, added after the stored rules. For tables
+                they apply to the answer text, not to the SQL.
+            source: ``"documents"`` or ``"table"``. ``"auto"`` uses the documents.
+            session_id: Store the turn in this conversation (ids are in ``sessions()``);
+                ``None`` uses the current one. It does not change which one is current.
+            use_history: ``False`` answers this question on its own (it is still stored);
+                ``None`` follows the settings.
 
         Raises:
-            ConfigError: A rule in ``prompts`` is invalid.
+            ConfigError: A rule in ``prompts`` is invalid, ``session_id`` is unknown, or
+                ``session_id`` or ``use_history=True`` is given while history is off. Or
+                ``source="table"`` without tables or with ``files``.
+            QueryError: For tables: no SQL worked, also after one retry, or it took too long.
+            TableError: The stored tables cannot be read.
             ModelNotInstalledError: A model is not installed.
             OllamaUnreachableError: Ollama cannot be reached.
             ModelError: Ollama reported another failure.
         """
         rules = self._call_rules(prompts)
-        self._checker.require("embeddings", "llm")
-        self._warn_stale(stacklevel=3)
-        return answer_question(
-            self._graph, question, self._file_filter(files), rules=rules, template=self._template
+        self._check_session(session_id, use_history)
+        route = self._forced_route(source, files)
+        ask_tables = self._prepare(route, stacklevel=4)
+        asked_at = datetime.now(UTC)
+        answer = answer_question(
+            self._graph,
+            question,
+            self._file_filter(files),
+            rules=rules,
+            template=self._template,
+            history=self._earlier_turns(session_id, use_history, stacklevel=3),
+            ask_tables=ask_tables,
         )
+        answer = replace(answer, route=route)
+        if not self._settings.history:
+            return answer
+        stored_in = self._store_turn(question, answer, asked_at, session_id, stacklevel=3)
+        return replace(answer, session_id=stored_in)
 
     def stream(
         self,
         question: str,
         files: str | Sequence[str] | None = None,
         prompts: str | Sequence[str] | None = None,
+        *,
+        source: str = "auto",
+        session_id: str | None = None,
+        use_history: bool | None = None,
     ) -> AnswerStream:
         """Like ``ask``, but return the answer text piece by piece.
 
-        Iterate the result for the text; its ``sources`` are available at once.
-        Errors are the same as for ``ask``; some can occur while iterating.
+        Iterate the result for the text; everything else is available at once (a follow-up
+        question is rewritten, and the SQL for a table question runs, during this call).
+        Errors are the same as for ``ask``; some can occur while iterating. With
+        ``history=True`` the turn is stored when the answer has been read to the end.
         """
         rules = self._call_rules(prompts)
-        self._checker.require("embeddings", "llm")
-        self._warn_stale(stacklevel=3)
-        return stream_answer(
-            self._graph, question, self._file_filter(files), rules=rules, template=self._template
+        self._check_session(session_id, use_history)
+        route = self._forced_route(source, files)
+        ask_tables = self._prepare(route, stacklevel=4)
+        asked_at = datetime.now(UTC)
+        answer = stream_answer(
+            self._graph,
+            question,
+            self._file_filter(files),
+            rules=rules,
+            template=self._template,
+            history=self._earlier_turns(session_id, use_history, stacklevel=3),
+            ask_tables=ask_tables,
         )
+        answer.route = route
+        if not self._settings.history:
+            return answer
+
+        def store(text: str) -> None:
+            whole = Answer(text, answer.sources, route=route, table=answer.table)
+            self._store_turn(question, whole, asked_at, session_id, stacklevel=4)
+
+        return AnswerStream(
+            answer.sources,
+            record_stream(answer, store),
+            answer.search_question,
+            route,
+            answer.table,
+        )
+
+    def new_session(self) -> str:
+        """Start a new conversation and make it the current one.
+
+        Returns:
+            Its id, for ``session_id`` in ``ask()``, ``history()`` and ``clear_history()``.
+
+        Raises:
+            ConfigError: History is off.
+            HistoryError: The history cannot be written.
+        """
+        if not self._settings.history:
+            raise ConfigError("history is off; turn it on with configure(history=True).")
+        session_id = uuid.uuid4().hex
+        self._history.add_session(session_id)
+        self._session_id = session_id
+        return session_id
+
+    def sessions(self) -> list[SessionInfo]:
+        """The stored conversations, the one used last first.
+
+        Raises:
+            HistoryError: The history cannot be read.
+        """
+        return self._history.sessions()
+
+    def history(self, session_id: str | None = None) -> list[Turn]:
+        """The turns of a conversation, oldest first.
+
+        Args:
+            session_id: An id from ``sessions()``; ``None`` is the current conversation.
+
+        Raises:
+            ConfigError: There is no conversation with that id.
+            HistoryError: The history cannot be read.
+        """
+        self._check_stored(session_id)
+        wanted = session_id or self._session_id
+        return [] if wanted is None else self._history.turns(wanted)
+
+    def clear_history(self, session_id: str | None = None, *, all_sessions: bool = False) -> int:
+        """Delete a conversation from the history, also from the file of a saved index.
+
+        Args:
+            session_id: An id from ``sessions()``; ``None`` is the current conversation.
+            all_sessions: Delete every conversation instead.
+
+        Returns:
+            How many turns were deleted.
+
+        Raises:
+            ConfigError: There is no conversation with that id, or both arguments are given.
+            HistoryError: The history cannot be written.
+        """
+        if all_sessions:
+            if session_id is not None:
+                raise ConfigError("give session_id or all_sessions=True, not both.")
+            return self._history.clear()
+        self._check_stored(session_id)
+        wanted = session_id or self._session_id
+        return 0 if wanted is None else self._history.clear(wanted)
 
     def preview_prompt(
         self,
         question: str,
         files: str | Sequence[str] | None = None,
         prompts: str | Sequence[str] | None = None,
+        *,
+        session_id: str | None = None,
     ) -> str:
         """Return the exact prompt ``ask`` would send, without calling the model.
 
-        Retrieval runs as for ``ask``, so the embedding model is needed.
+        Retrieval runs as for ``ask``, so the embedding model is needed. A follow-up question
+        is not rewritten, because that needs the model: the search uses the previous question
+        plus this one, so ``ask`` can find other chunks.
+
+        Args:
+            question: The question.
+            files: Only use these file names.
+            prompts: Extra rules for this call only.
+            session_id: Preview a question in this conversation; ``None`` is the current one.
 
         Raises:
-            ConfigError: A rule in ``prompts`` is invalid.
+            ConfigError: A rule in ``prompts`` is invalid, or ``session_id`` is unknown.
             ModelNotInstalledError: The embedding model is not installed.
             OllamaUnreachableError: Ollama cannot be reached.
         """
         rules = self._call_rules(prompts)
+        self._check_session(session_id)
         self._checker.require("embeddings")
         self._warn_stale(stacklevel=3)
+        history = self._earlier_turns(session_id, None, stacklevel=3)
         sources = select_sources(
             self._store,
             self._embeddings,
-            question,
+            fallback_search(question, history) if history else question,
             k=self._settings.top_k,
             files=self._file_filter(files),
             min_score=self._settings.min_score,
         )
         if not sources:
             logger.info("no chunks selected: ask() would answer without calling the model")
-        return build_prompt(question, sources, rules, self._template)
+        return build_prompt(question, sources, rules, self._template, history)
 
     def add_prompt(self, rule: str) -> None:
         """Add a plain-text rule for the model, used from the next question on.
@@ -689,7 +897,7 @@ class ChatboxRAG:
             embeddings = (
                 self._target_embeddings
                 if label == self._target_label
-                else OllamaEmbedder(name or "", self._url, resolved.keep_alive)
+                else self._open_embedder(name or "", self._url, resolved.keep_alive)
             )
             if printer is not None:
                 printer.index(step, len(groups), config_label(configs[first]))
@@ -779,7 +987,7 @@ class ChatboxRAG:
                 "judge_llm must be 'ollama:<name>', a LangChain chat model object or None; "
                 f"got {type(judge_llm).__name__}."
             )
-        judge = build_chat_model(
+        judge = self._open_llm(
             name,
             self._url,
             temperature=0.0,
@@ -798,7 +1006,7 @@ class ChatboxRAG:
         )
         if name is None or (config.llm is None and unchanged):
             return self._llm, self._model_label
-        llm = build_chat_model(
+        llm = self._open_llm(
             name,
             self._url,
             temperature=settings.temperature,
@@ -826,6 +1034,54 @@ class ChatboxRAG:
         for file_hash in hashes:
             self._store.remove(file_hash)
         return bool(hashes)
+
+    # --- tables ----------------------------------------------------------------------
+
+    def add_table(
+        self, path: str | Path, name: str | None = None, sheet: str | None = None
+    ) -> list[TableInfo]:
+        """Store a CSV, Excel (``.xlsx``, ``.xlsm``) or Parquet file as a table.
+
+        Needs the ``[tables]`` extra. The data is copied, so the file is not needed later. The
+        first row of a CSV file or a sheet is the header. Only the values of a workbook are
+        read: a formula gives its saved result, and macros never run. A file of more than
+        100 MB gives a warning, and one above ``max_table_bytes`` is refused.
+
+        Args:
+            path: The file. CSV must be UTF-8.
+            name: Name of the table: lowercase letters, digits and ``_``. ``None`` makes one
+                from the file name (and the sheet name).
+            sheet: Only this sheet of a workbook; ``None`` makes a table of every sheet with data.
+
+        Returns:
+            The new tables. If one cannot be added, none is.
+
+        Raises:
+            ExtraNotInstalledError: The ``[tables]`` extra is not installed.
+            TableError: The file cannot be read completely, or is too big.
+            ConfigError: The name is invalid or taken, or there is no such sheet.
+        """
+        require_extra()
+        added, notes = self._tables.add(Path(path), name, sheet, self._settings.max_table_bytes)
+        for note in notes:
+            warnings.warn(note, UserWarning, stacklevel=2)
+        return added
+
+    @property
+    def tables(self) -> list[str]:
+        """Names of the stored tables, sorted. Needs the ``[tables]`` extra."""
+        require_extra()
+        return self._tables.names()
+
+    def table_info(self) -> list[TableInfo]:
+        """Source, rows and columns of each table, sorted by name."""
+        require_extra()
+        return [record.info for record in self._tables.records()]
+
+    def remove_table(self, name: str) -> bool:
+        """Delete a table. Returns ``False`` if there is none with that name."""
+        require_extra()
+        return self._tables.remove(name)
 
     # --- settings --------------------------------------------------------------------
 
@@ -945,11 +1201,14 @@ class ChatboxRAG:
         )
         return self.document_info()
 
-    def save(self, path: str | Path, *, overwrite: bool = False) -> None:
-        """Write the index to a folder (SPEC §11); ``ChatboxRAG.load`` reads it back.
+    def save(
+        self, path: str | Path, *, overwrite: bool = False, include_history: bool = False
+    ) -> None:
+        """Write the index to a folder; ``ChatboxRAG.load`` reads it back.
 
         The folder holds the document text, the chunks, the vectors, the prompt rules and the
-        current settings in plain files (JSON, JSON lines and raw float32 numbers). Anyone who
+        current settings in plain files (JSON, JSON lines and raw float32 numbers), and the
+        tables in a DuckDB file. Anyone who
         can read it can read your documents. A ``base_url`` is never written. A stale index is
         saved with both the settings it was built with and the current ones, so it is still
         stale after loading. The folder is written aside and renamed into place, so a failure
@@ -958,12 +1217,27 @@ class ChatboxRAG:
         Args:
             path: The folder to create.
             overwrite: Replace an existing save. A folder that is not a save is never replaced.
+                A chat history already in the folder is always kept; ``clear_history()``
+                deletes conversations.
+            include_history: Also save the chat history (questions and answers, which can
+                quote the documents). It is added to a history already in the folder, and
+                from then on every turn is written to this folder at once.
 
         Raises:
             IndexExistsError: The path exists and ``overwrite`` is false.
             ConfigError: ``overwrite`` is true but the path is not a save folder.
+            HistoryError: A history to keep or add cannot be read; nothing was changed.
+            TableError: The tables cannot be read; nothing was changed.
         """
-        write_folder(path, self._index_data(), overwrite)
+        data = self._index_data()
+        if records := self._tables.records():
+            data.tables = records
+            data.table_files = {TABLES_DB: self._tables.database()}
+        write_folder(path, data, overwrite, self._history if include_history else None)
+        self._tables.saved_to(Path(path) / TABLES_DB)
+        if include_history:
+            old, self._history = self._history, HistoryStore(Path(path) / HISTORY_FILE)
+            old.close()
 
     def export(
         self,
@@ -972,9 +1246,11 @@ class ChatboxRAG:
         files: str | Sequence[str] | None = None,
         include_prompts: bool = False,
         include_settings: bool = False,
+        include_history: bool = False,
+        include_tables: bool = False,
         overwrite: bool = False,
     ) -> None:
-        """Write the index (or some of its documents) to one ``.rag`` file (SPEC §12).
+        """Write the index (or some of its documents) to one ``.rag`` file.
 
         The file is a zip with the document text, chunks, vectors and stored pages in plain
         form: anyone who can read it can read your documents. By default it contains no
@@ -990,14 +1266,29 @@ class ChatboxRAG:
             include_prompts: Also write the prompt rules and the custom template.
             include_settings: Also write ``top_k``, ``min_score`` and the chunking settings
                 in use (never connection settings).
+            include_history: Also write the chat history: every stored question and answer, in
+                plain text. Not possible together with ``files``.
+            include_tables: Also write every table, also when ``files`` selects documents.
             overwrite: Replace an existing ``.rag`` file made by ``export()``.
 
         Raises:
-            ConfigError: A name in ``files`` is not indexed, or the path exists and is not
-                a ``.rag`` file.
+            ConfigError: A name in ``files`` is not indexed, ``files`` is combined with
+                ``include_history``, or the path exists and is not a ``.rag`` file.
             IndexExistsError: The path exists and ``overwrite`` is false.
+            HistoryError: The history cannot be read.
+            ExtraNotInstalledError: ``include_tables`` without the ``[tables]`` extra.
+            TableError: The tables cannot be read, or have too many rows for a ``.rag`` file.
         """
+        if include_tables:
+            require_extra()
+        if include_history and files is not None:
+            raise ConfigError(
+                "include_history=True needs the whole index: earlier answers can quote documents "
+                "that files= leaves out. Export without files=, or without the history."
+            )
         data = self._index_data(prompts=include_prompts, settings=False)
+        if include_history:
+            data.history = self._history.all_turns()
         if include_settings:
             used = set(
                 ignored_settings(self._settings.chunking, self._chunker, CHUNK_SETTING_NAMES)
@@ -1019,7 +1310,14 @@ class ChatboxRAG:
             if not wanted:
                 raise ConfigError("files is empty: name at least one indexed file, or use None.")
             data = select_documents(data, {known[name] for name in wanted})
-        write_rag(path, data, overwrite)
+        if not include_tables:
+            write_rag(path, data, overwrite)
+            return
+        with tempfile.TemporaryDirectory(prefix="chatboxrag-export-") as folder:
+            parquet = self._tables.export_parquet(Path(folder))
+            data.tables = self._tables.records()
+            data.table_files = {f"tables/{name}.parquet": file for name, file in parquet.items()}
+            write_rag(path, data, overwrite)
 
     def import_file(
         self,
@@ -1028,18 +1326,23 @@ class ChatboxRAG:
         reembed: bool = False,
         replace: bool = False,
         progress: Progress = None,
+        include_history: bool = False,
         max_total_bytes: int | None = None,
         max_text_bytes: int | None = None,
         max_vector_bytes: int | None = None,
         max_chunks: int | None = None,
+        max_history_bytes: int | None = None,
+        max_tables_bytes: int | None = None,
     ) -> list[AddResult]:
-        """Add the documents of a ``.rag`` file to this index (SPEC §12).
+        """Add the documents and tables of a ``.rag`` file to this index.
 
-        The file is untrusted: it is read without extracting anything and checked fully (see
-        ``export.py``); the limits can be raised with the ``max_*`` arguments. Nothing is
-        changed unless everything is valid. If the file contains prompt rules, a template or
-        settings, they are applied and announced with a warning that says exactly what was
-        loaded. Uses this object's own ``base_url`` (a file never carries one).
+        The file is untrusted: it is checked fully, and only tables are ever extracted, to a
+        private temporary folder (see ``export.py``); the limits can be raised with the ``max_*``
+        arguments. Nothing is changed unless everything is valid. If the file contains prompt
+        rules, a template or settings, they are applied and announced with a warning that says
+        exactly what was loaded. Uses this object's own ``base_url`` (a file never carries one).
+        Tables in the file are added too, with a warning that lists them. Without the
+        ``[tables]`` extra they are left out, and the warning says so.
 
         Args:
             path: The ``.rag`` file.
@@ -1047,12 +1350,18 @@ class ChatboxRAG:
                 again with this object's model (needs that model; the old vectors are dropped).
             replace: Replace documents that are already indexed (the same content, or another
                 version under the same name). Without it, known content is skipped and a
-                different document with the same name raises ``ConfigError``.
+                different document with the same name raises ``ConfigError``. The same holds
+                for tables.
             progress: As for ``add()`` (used only with ``reembed``).
+            include_history: Also add the chat history in the file, as new conversations (the
+                current one stays the same). Conversations already stored here are skipped. A
+                warning gives the counts. Needs ``history=True``.
             max_total_bytes: Replaces the limit on the total uncompressed size.
             max_text_bytes: Replaces the limit on each of pages, chunks and parents.
             max_vector_bytes: Replaces the limit on the vectors file.
             max_chunks: Replaces the limit on the number of chunks.
+            max_history_bytes: Replaces the limit on the chat history.
+            max_tables_bytes: Replaces the limit on the table data, packed and unpacked.
 
         Returns:
             One result per document in the file.
@@ -1060,9 +1369,23 @@ class ChatboxRAG:
         Raises:
             IndexFormatError: The file is damaged, edited, over a limit, hostile or not understood.
             EmbeddingMismatchError: Built with another embedding model and ``reembed`` is false.
-            ConfigError: The index is stale, its chunking differs from the file's, or a name clash.
+            ConfigError: The index is stale, its chunking differs from the file's, a name
+                clash, or ``include_history`` while history is off.
+            HistoryError: The history cannot be written; no document was added.
+            TableError: A table is not what the file says; nothing was added.
         """
-        limits = make_limits(max_total_bytes, max_text_bytes, max_vector_bytes, max_chunks)
+        if include_history and not self._settings.history:
+            raise ConfigError(
+                "include_history=True needs history; turn it on with configure(history=True)."
+            )
+        limits = make_limits(
+            max_total_bytes,
+            max_text_bytes,
+            max_vector_bytes,
+            max_chunks,
+            max_history_bytes,
+            max_tables_bytes,
+        )
         callback = make_progress(progress)
         data = read_rag(path, limits)
         self._sync_empty_index()
@@ -1129,6 +1452,8 @@ class ChatboxRAG:
             drop = outdated - {d.file_hash for d in todo}
             steps = [(p.file, p.file_hash, p.status, p.indexed_as) for p in plan]
         rules, template, config = self._import_extras(data)
+        new_tables = data.tables if data.tables and extra_installed() else []
+        new_tables = self._tables.plan_import(new_tables, replace)
 
         by_hash: dict[str, list[int]] = {}
         for i, chunk in enumerate(data.chunks):
@@ -1141,12 +1466,23 @@ class ChatboxRAG:
         else:
             vectors = [data.vectors[by_hash[d.file_hash]].tolist() for d in todo]
 
+        with tempfile.TemporaryDirectory(prefix="chatboxrag-import-") as folder:
+            wanted = {f"tables/{record.info.name}.parquet" for record in new_tables}
+            members = {name: m for name, m in data.table_members.items() if name in wanted}
+            parquet = extract_tables(path, members, Path(folder)) if members else {}
+            staged = self._tables.stage_import(new_tables, parquet, limits.max_tables_bytes)
+
         # --- commit: everything above was checked ---------------------------------------
         was_empty = self._store.count() == 0
         added = [d.file_hash for d in todo if d.file_hash not in old_hashes]
+        imported = ImportedHistory([], 0, 0)
+        added_tables: list[str] = []
         try:
             for doc, chunks, vecs in zip(todo, groups, vectors, strict=True):
                 self._store.add(chunks, vecs, [doc])
+            if include_history and data.history:
+                imported = self._history.import_sessions(data.history)
+            added_tables = self._tables.commit_import(staged)
             for file_hash in drop:
                 self._store.remove(file_hash)
             if was_empty and data.chunks:
@@ -1155,6 +1491,13 @@ class ChatboxRAG:
         except BaseException:
             for file_hash in added:  # a failure part-way: take back what was newly added
                 self._store.remove(file_hash)
+            with contextlib.suppress(HistoryError):
+                for session_id in imported.session_ids:
+                    self._history.clear(session_id)
+            self._tables.discard_import(staged)
+            with contextlib.suppress(TableError):
+                for name in added_tables:
+                    self._tables.remove(name)
             raise
         counts = {doc.file_hash: doc.n_chunks for doc in self._store.documents()}
         results = [
@@ -1162,8 +1505,48 @@ class ChatboxRAG:
             for file, file_hash, status, indexed_as in steps
         ]
         self._apply_import_extras(rules, template, config)
+        self._report_import_history(data, include_history, imported)
+        if data.tables:
+            self._report_import_tables(data.tables, [record.info.name for record in new_tables])
         self._warn_stale(stacklevel=3)
         return results
+
+    @staticmethod
+    def _report_import_history(
+        data: IndexData, include_history: bool, imported: ImportedHistory
+    ) -> None:
+        """Say what happened to the chat history of an imported file."""
+        if not include_history:
+            if data.history:
+                logger.info("the file has a chat history; include_history=True imports it")
+            return
+        if data.history is None:
+            message = "this file contains no chat history; only its documents were imported."
+        else:
+            message = (
+                f"{len(imported.session_ids)} chat session(s) with {imported.n_turns} turn(s) "
+                f"were imported from this file; {imported.n_skipped} already stored here were "
+                "skipped. Use sessions() to see them and clear_history() to delete them."
+            )
+        warnings.warn(message, UserWarning, stacklevel=3)
+
+    @staticmethod
+    def _report_import_tables(records: list[TableRecord], added: list[str]) -> None:
+        """Say which tables of an imported file were added."""
+        names = [record.info.name for record in records]
+        if not extra_installed():
+            message = (
+                f"this file contains {len(names)} table(s) that were NOT imported "
+                f"({', '.join(names)}): the [tables] extra is missing. Run pip install "
+                "'chatboxrag[tables]' and import the file again."
+            )
+        else:
+            message = f"{len(added)} table(s) were imported from this file"
+            message += f": {', '.join(added)}." if added else "."
+            if len(added) < len(names):
+                message += f" {len(names) - len(added)} already stored here were skipped."
+            message += " Use table_info() to see them and remove_table() to delete them."
+        warnings.warn(message, UserWarning, stacklevel=3)
 
     def _check_new_vectors(self, vectors: list[list[list[float]]]) -> None:
         """Vectors from the embedding model must all have one size, match the index, be numbers."""
@@ -1245,6 +1628,7 @@ class ChatboxRAG:
         max_text_bytes: int | None = None,
         max_vector_bytes: int | None = None,
         max_chunks: int | None = None,
+        max_tables_bytes: int | None = None,
         **settings: Any,
     ) -> "ChatboxRAG":
         """Reopen an index written by ``save()``.
@@ -1259,17 +1643,37 @@ class ChatboxRAG:
         and the limits can be raised with the ``max_*`` arguments.
         The saved prompt rules, template and settings are restored WITHOUT a warning (it is
         your own saved index): read a folder you did not write with ``inspect_index()`` first.
+        With ``history=True`` (saved or given here) a new conversation starts, and its turns are
+        written to this folder at once. To continue an old one, pass its id from ``sessions()``
+        to ``ask(..., session_id=...)``.
 
         Raises:
             IndexFormatError: Missing, damaged, edited, over a limit or not understood.
+            HistoryError: History is on and the history file in the folder cannot be used.
+            ExtraNotInstalledError: The folder has tables and the ``[tables]`` extra is missing.
+            TableError: The table file holds anything but the listed tables.
             EmbeddingMismatchError: The index was built with a ready-made embeddings object
                 that cannot be recreated and a different model was asked for.
             ConfigError: A saved or overridden setting is invalid, or ``embeddings`` is needed.
         """
-        limits = make_limits(max_total_bytes, max_text_bytes, max_vector_bytes, max_chunks)
-        chat = cls._from_data(
-            read_folder(path, limits), llm, embeddings, base_url, prompts, settings
+        limits = make_limits(
+            max_total_bytes,
+            max_text_bytes,
+            max_vector_bytes,
+            max_chunks,
+            max_tables_bytes=max_tables_bytes,
         )
+        data = read_folder(path, limits)
+        # Without the extra this raises: going on without the tables would lose them at the
+        # next save().
+        tables = TableStore.open_saved(Path(path) / TABLES_DB, data.tables) if data.tables else None
+        chat = cls._from_data(data, llm, embeddings, base_url, prompts, settings)
+        if tables is not None:
+            chat._tables = tables
+        chat._history.close()
+        chat._history = HistoryStore(Path(path) / HISTORY_FILE)
+        if chat._settings.history:
+            chat._history.check()
         chat._warn_stale(stacklevel=3)
         return chat
 
@@ -1445,7 +1849,49 @@ class ChatboxRAG:
             self._llm,
             top_k=self._settings.top_k,
             min_score=self._settings.min_score,
+            rewrite_followups=self._settings.rewrite_followups,
         )
+
+    def _ask_tables(self, question: str) -> TableReply:
+        """Write and run the SQL for a question."""
+        settings = self._settings
+        return answer_table(
+            self._tables,
+            self._llm,
+            question,
+            sample_rows=settings.table_sample_rows,
+            max_rows=settings.table_max_rows,
+            timeout=settings.table_timeout,
+            num_ctx=settings.num_ctx,
+            max_tokens=settings.max_tokens,
+        )
+
+    def _forced_route(self, source: str, files: str | Sequence[str] | None) -> Route | None:
+        """Check ``source``; ``None`` for ``"auto"``."""
+        choices = ("auto", "documents", "table")
+        if source not in choices:
+            raise ConfigError(
+                f"source must be one of {', '.join(choices)}; got {source!r}."
+                f"{did_you_mean(source, choices)}"
+            )
+        if source == "auto":
+            return None
+        if source == "documents":
+            return Route("documents", "forced", "source='documents' was given")
+        if not self._tables.names():
+            raise ConfigError("source='table' needs a table; add one with add_table().")
+        if files is not None:
+            raise ConfigError("files= chooses documents; it cannot be used with source='table'.")
+        return Route("table", "forced", "source='table' was given")
+
+    def _prepare(self, route: Route | None, stacklevel: int) -> AskTables | None:
+        """Check what the answer needs; return what asks the tables when it comes from them."""
+        if route is not None and route.source == "table":
+            self._checker.require("llm")
+            return self._ask_tables
+        self._checker.require("embeddings", "llm")
+        self._warn_stale(stacklevel=stacklevel)
+        return None
 
     def _stale(self) -> tuple[str, str] | None:
         """``(built with, now set to)`` when the index no longer matches, else ``None``."""
@@ -1558,7 +2004,7 @@ class ChatboxRAG:
             return self._llm, None, detected
         if new_model is _KEEP and not changed:
             return self._llm, name, detected
-        llm = build_chat_model(
+        llm = self._open_llm(
             name,
             self._url,
             temperature=resolved.temperature,
@@ -1575,7 +2021,7 @@ class ChatboxRAG:
             return self._target_embeddings, self._target_name
         if isinstance(new, str):
             name = parse_model_name(new)
-            return OllamaEmbedder(name, self._url, resolved.keep_alive), name
+            return self._open_embedder(name, self._url, resolved.keep_alive), name
         if not isinstance(new, Embeddings):
             raise ConfigError(
                 "embeddings must be 'ollama:<name>' or a LangChain embeddings object; "
@@ -1617,6 +2063,80 @@ class ChatboxRAG:
             warnings.warn(problem, UserWarning, stacklevel=stacklevel)
         if "prompt_template" in changes and self._template is not None:
             warn_if_large(self._rules, self._template, settings.num_ctx, stacklevel=stacklevel)
+
+    def _check_session(self, session_id: str | None, use_history: bool | None = None) -> None:
+        """Refuse history arguments of a question that cannot work."""
+        if use_history is not None and not isinstance(use_history, bool):
+            raise ConfigError(f"use_history must be True, False or None; got {use_history!r}.")
+        if not self._settings.history and (session_id is not None or use_history):
+            name = "session_id" if session_id is not None else "use_history=True"
+            raise ConfigError(f"{name} needs history; turn it on with configure(history=True).")
+        try:
+            self._check_stored(session_id)
+        except HistoryError as error:
+            # Reading the earlier turns, or storing this one, warns the user about it.
+            logger.warning("the session could not be looked up: %s", error)
+
+    def _earlier_turns(
+        self, session_id: str | None, use_history: bool | None, stacklevel: int
+    ) -> list[tuple[str, str]]:
+        """The earlier questions and answers the model sees. A failure only warns."""
+        settings = self._settings
+        wanted = session_id or self._session_id
+        if not settings.history or use_history is False or not settings.history_turns or not wanted:
+            return []
+        try:
+            turns = self._history.turns(wanted, last=settings.history_turns)
+        except HistoryError as error:
+            logger.warning("the chat history could not be read: %s", error)
+            warnings.warn(
+                f"the question is answered without the earlier conversation: {error}",
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+            return []
+        return history_pairs(turns, settings.max_tokens)
+
+    def _check_stored(self, session_id: str | None) -> None:
+        """Refuse an id that is not stored (the current one may not have turns yet)."""
+        if session_id is None or session_id == self._session_id:
+            return
+        if not isinstance(session_id, str) or not self._history.has_session(session_id):
+            raise ConfigError(f"there is no session {session_id!r}; see sessions() for the ids.")
+
+    def _store_turn(
+        self,
+        question: str,
+        answer: Answer,
+        asked_at: datetime,
+        session_id: str | None,
+        stacklevel: int,
+    ) -> str | None:
+        """Store a finished turn. A failure only warns: the user must not lose the answer."""
+        if session_id is None:
+            self._session_id = self._session_id or uuid.uuid4().hex
+            session_id = self._session_id
+        sources = [TurnSource(s.file, s.page, s.page_end or s.page) for s in answer.sources]
+        try:
+            self._history.add_turn(
+                session_id,
+                question,
+                answer.text,
+                asked_at=asked_at,
+                sources=sources,
+                llm=self._model_label,
+                route=answer.route,
+                sql=None if answer.table is None else answer.table.sql,
+            )
+        except (HistoryError, ConfigError) as error:  # ConfigError: closed while streaming
+            logger.warning("a turn was not stored in the chat history: %s", error)
+            warnings.warn(
+                f"the answer was not stored in the chat history: {error}",
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+            return None
+        return session_id
 
     def _call_rules(self, prompts: str | Sequence[str] | None) -> list[str]:
         """Stored rules plus the rules for one call; the latter are not stored."""
