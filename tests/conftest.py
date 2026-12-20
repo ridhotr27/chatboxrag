@@ -14,7 +14,28 @@ from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from pydantic import Field
 
+from chatboxrag.history import HistoryStore
+
 DIMENSION = 256
+
+
+@pytest.fixture(autouse=True)
+def close_histories(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Close every history a test opened: Python 3.13 warns about the ones left open.
+
+    The warning comes whenever Python cleans up, so it could land in a later, unrelated test.
+    """
+    opened: list[HistoryStore] = []
+    create = HistoryStore.__init__
+
+    def remember(self: HistoryStore, *args: object, **kwargs: object) -> None:
+        create(self, *args, **kwargs)  # type: ignore[arg-type]
+        opened.append(self)
+
+    monkeypatch.setattr(HistoryStore, "__init__", remember)
+    yield
+    for store in opened:
+        store.close()
 
 
 def _embed(text: str) -> list[float]:

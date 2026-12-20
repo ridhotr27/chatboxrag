@@ -87,17 +87,12 @@ class HistoryStore:
     """
 
     def __init__(self, path: Path | None = None) -> None:
-        """Use the file at ``path``, or memory. A missing file is created by the first write."""
+        """Use the file at ``path``, or memory. The first write creates either one."""
         self.path = None if path is None else path.resolve()
         self._lock = threading.RLock()
         self._memory: sqlite3.Connection | None = None
         self._closed = False
         self._checked: tuple[int, int] | None = None  # the file that passed the full check
-        if path is None:
-            self._memory = sqlite3.connect(
-                ":memory:", isolation_level=None, check_same_thread=False
-            )
-            _create(self._memory)
 
     def close(self) -> None:
         """Release the history; one kept in memory is lost. Safe to call twice."""
@@ -307,7 +302,14 @@ class HistoryStore:
                 if self._closed:
                     raise HistoryError("the history was closed with close().")
                 try:
-                    if self._memory is not None:
+                    if self.path is None:
+                        if self._memory is None:
+                            if not write:
+                                return empty
+                            self._memory = sqlite3.connect(
+                                ":memory:", isolation_level=None, check_same_thread=False
+                            )
+                            _create(self._memory)
                         return _transaction(self._memory, work, write)
                     return self._run_file(work, empty, write, deadline)
                 except (_MovedError, FileNotFoundError):
@@ -359,16 +361,23 @@ class HistoryStore:
             return work(db)
 
         wait = max(0.0, deadline - time.monotonic())
-        with closing(sqlite3.connect(self.path, timeout=wait, isolation_level=None)) as db:
-            db.execute("PRAGMA trusted_schema=OFF")
-            # Cleared conversations are overwritten in the file, not only unlinked.
-            db.execute("PRAGMA secure_delete=ON")
-            if not self._check(db):
-                if not write:
-                    return empty
-                _create(db)
-                self._check(db)
-            return _transaction(db, still_here, write)
+        try:
+            with closing(sqlite3.connect(path, timeout=wait, isolation_level=None)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                # Cleared conversations are overwritten in the file, not only unlinked.
+                db.execute("PRAGMA secure_delete=ON")
+                if not self._check(db):
+                    if not write:
+                        return empty
+                    _create(db)
+                    self._check(db)
+                return _transaction(db, still_here, write)
+        except sqlite3.OperationalError as error:
+            # SQLite found no file, or no place for its side files: nothing was stored. save()
+            # may have moved the folder away just then, and the new one can be back already.
+            if _code(error) == sqlite3.SQLITE_CANTOPEN and _identity(path) != opened:
+                raise _MovedError from None
+            raise
 
     def _check(self, db: sqlite3.Connection) -> bool:
         """Check that the open file is a history we can use; ``False`` if it is still empty.
@@ -571,8 +580,13 @@ def _identity(path: Path) -> tuple[int, int]:
 
 
 def _is_busy(error: sqlite3.Error) -> bool:
+    return _code(error) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+def _code(error: sqlite3.Error) -> int | None:
+    """SQLite's main error code, without the extra detail in the higher bits."""
     code = getattr(error, "sqlite_errorcode", None)
-    return code is not None and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return None if code is None else code & 0xFF
 
 
 def _parse_sources(text: str) -> list[TurnSource]:

@@ -6,6 +6,7 @@ import logging
 import multiprocessing
 import os
 import runpy
+import shutil
 import sqlite3
 import threading
 import time
@@ -616,6 +617,44 @@ def test_two_processes_write_at_once(tmp_path: Path) -> None:
     assert len(stored) == 2 * count  # none lost, none twice, numbered 1..n
     for name in "ab":
         assert [q for q in stored if q[0] == name] == [f"{name}{i}" for i in range(count)]
+
+
+def test_a_folder_replaced_while_the_file_is_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, away = tmp_path / "s", tmp_path / "away"
+    home.mkdir()
+    store = HistoryStore(home / HISTORY_FILE)
+    put(store, "s", "first")
+    connect = sqlite3.connect
+    tries: list[object] = []
+
+    def slow_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        tries.append(args[0])
+        if len(tries) > 1:
+            return connect(*args, **kwargs)
+        home.rename(away)
+        try:
+            return connect(*args, **kwargs)  # fails: there is no folder at this moment
+        finally:
+            shutil.copytree(away, home)
+
+    monkeypatch.setattr(sqlite3, "connect", slow_connect)
+    put(store, "s", "second")
+    assert len(tries) == 2
+    assert questions(store, "s") == ["first", "second"]
+
+
+def test_no_database_is_opened_before_the_first_turn(chat: ChatboxRAG, tmp_path: Path) -> None:
+    chat.configure(history=False)
+    chat.ask("What colour are bananas?")
+    chat.save(tmp_path / "s", include_history=True)
+    store = HistoryStore()
+    assert (store.sessions(), store.all_turns(), store.counts()) == ([], [], (0, 0))
+    assert store._memory is None and chat._history._memory is None
+    put(store, "s", "first")
+    assert questions(store, "s") == ["first"]
+    store.close()
 
 
 def test_turns_stored_while_the_folder_is_replaced(chat: ChatboxRAG, tmp_path: Path) -> None:
