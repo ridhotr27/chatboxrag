@@ -219,9 +219,9 @@ def test_the_saved_chat_model_object_falls_back_with_a_warning(
     fake_ollama: FakeOllama, filled: ChatboxRAG, tmp_path: Path
 ) -> None:
     filled.save(tmp_path / "s")
-    with pytest.warns(UserWarning, match="cannot be restored; using ollama:qwen2:0.5b"):
+    with pytest.warns(UserWarning, match="cannot be restored; using ollama:qwen2.5:7b"):
         loaded = ChatboxRAG.load(tmp_path / "s", embeddings=FakeEmbeddings())
-    assert loaded.get_config()["llm"] == "ollama:qwen2:0.5b"
+    assert loaded.get_config()["llm"] == "ollama:qwen2.5:7b"
 
 
 def test_everything_works_after_load(

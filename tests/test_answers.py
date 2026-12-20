@@ -278,17 +278,24 @@ def test_search_only_report_has_no_answer_lines(chat: ChatboxRAG) -> None:
 
 
 def test_tiny_judges_are_refused(fake_ollama: FakeOllama, pdf: Path) -> None:
-    chat = ChatboxRAG(embeddings=FakeEmbeddings(), config=RAGConfig(top_k=1))  # qwen2:0.5b
+    chat = ChatboxRAG("ollama:qwen2:0.5b", FakeEmbeddings(), RAGConfig(top_k=1))  # a tiny model
     chat.add(pdf)
     with pytest.raises(ConfigError, match="qwen2:0.5b is too small to judge.*judge_llm="):
         chat.evaluate(QUESTIONS, answers=True)
     with pytest.raises(ConfigError, match="too small to judge"):
         chat.evaluate(QUESTIONS, answers=True, judge_llm="ollama:qwen2:0.5b")
-    with pytest.raises(ModelNotInstalledError, match="qwen2.5:7b"):
-        chat.evaluate(QUESTIONS, answers=True, judge_llm="ollama:qwen2.5:7b")
+    with pytest.raises(ModelNotInstalledError, match="llama3.1:8b"):
+        chat.evaluate(QUESTIONS, answers=True, judge_llm="ollama:llama3.1:8b")
     with pytest.raises(ConfigError, match="judge_llm must be"):
         chat.evaluate(QUESTIONS, answers=True, judge_llm=7)  # type: ignore[arg-type]
     chat.evaluate(QUESTIONS)  # search only needs no judge
+
+
+def test_the_default_model_is_big_enough_to_judge(fake_ollama: FakeOllama) -> None:
+    chat = ChatboxRAG(embeddings=FakeEmbeddings())
+    assert chat.get_config()["llm"] == "ollama:qwen2.5:7b"
+    judge, label = chat._judge_model(None)  # not refused: a 7B model is not tiny
+    assert label == "ollama:qwen2.5:7b"
 
 
 def test_a_named_judge_is_built_with_temperature_0(fake_ollama: FakeOllama, pdf: Path) -> None:
@@ -320,14 +327,14 @@ def test_compare_with_answers(chat: ChatboxRAG, judge: ScriptedChatModel) -> Non
 
 def test_compare_checks_config_models_first(chat: ChatboxRAG, judge: ScriptedChatModel) -> None:
     calls: list[tuple[int, int]] = []
-    with pytest.raises(ModelNotInstalledError, match="qwen2.5:7b"):
+    with pytest.raises(ModelNotInstalledError, match="llama3.1:8b"):
         chat.compare(
             QUESTIONS,
-            configs=[RAGConfig(), RAGConfig(llm="ollama:qwen2.5:7b")],
+            configs=[RAGConfig(), RAGConfig(llm="ollama:llama3.1:8b")],
             answers=True,
             judge_llm=judge,
             progress=lambda done, total: calls.append((done, total)),
         )
     assert calls == []
     # without answers the llm of a config is not needed
-    chat.compare(QUESTIONS, configs=[RAGConfig(llm="ollama:qwen2.5:7b")])
+    chat.compare(QUESTIONS, configs=[RAGConfig(llm="ollama:llama3.1:8b")])

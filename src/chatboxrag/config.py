@@ -401,7 +401,7 @@ def merge_config(config: RAGConfig, changes: Mapping[str, Any]) -> RAGConfig:
         if name == "model":
             raise ConfigError(
                 "unknown setting 'model': use llm=... to change the chat model "
-                "(for example llm='ollama:qwen2:0.5b')."
+                "(for example llm='ollama:qwen2.5:7b')."
             )
         if name == "base_url":
             raise ConfigError(

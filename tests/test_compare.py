@@ -71,7 +71,7 @@ def test_models_from_rag_config_are_used(fake_ollama: FakeOllama) -> None:
     fake_ollama.models["bge-m3:latest"] = "567M"
     chat = ChatboxRAG(config=RAGConfig(embeddings="ollama:bge-m3", top_k=3))
     assert chat.get_config()["embeddings"] == "ollama:bge-m3"
-    assert chat.get_config()["llm"] == "ollama:qwen2:0.5b"  # the default
+    assert chat.get_config()["llm"] == "ollama:qwen2.5:7b"  # the default
     assert chat.get_config()["top_k"] == 3
 
 

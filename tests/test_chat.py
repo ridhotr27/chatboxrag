@@ -283,7 +283,7 @@ def test_default_models_follow_the_spec(monkeypatch: pytest.MonkeyPatch) -> None
     llm, embeddings = built["llm"], built["embeddings"]
     assert isinstance(llm, ChatOllama)
     assert (llm.model, llm.temperature, llm.num_ctx, llm.num_predict, llm.keep_alive) == (
-        "qwen2:0.5b",
+        "qwen2.5:7b",
         0,
         4096,
         256,

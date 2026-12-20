@@ -241,7 +241,7 @@ def test_missing_models_warn_but_do_not_fail(
     with caplog.at_level(logging.WARNING, logger="chatboxrag"):
         chat = ChatboxRAG()
 
-    assert "ollama pull qwen2:0.5b" in caplog.text
+    assert "ollama pull qwen2.5:7b" in caplog.text
     assert "ollama pull nomic-embed-text" in caplog.text
     assert chat.documents == []
     assert chat.remove("x.pdf") is False
@@ -259,13 +259,13 @@ def test_calls_raise_when_the_embedding_model_is_missing(
 
 
 def test_missing_llm_blocks_only_answering(fake_ollama: FakeOllama, pdf: Path) -> None:
-    del fake_ollama.models["qwen2:0.5b"]
+    del fake_ollama.models["qwen2.5:7b"]
     chat = ChatboxRAG()
 
     chat.add(pdf)
     assert chat.search("bananas")
     for method in (chat.ask, chat.stream):
-        with pytest.raises(ModelNotInstalledError, match=r"ollama pull qwen2:0\.5b"):
+        with pytest.raises(ModelNotInstalledError, match=r"ollama pull qwen2\.5:7b"):
             method("question")
 
 
@@ -306,13 +306,13 @@ def test_check_all_good() -> None:
     result = ChatboxRAG().check()
 
     assert result.ok and result.server_reachable
-    assert (result.llm.installed, result.llm.size_class) == (True, "tiny")
+    assert (result.llm.installed, result.llm.size_class) == (True, "medium")
     assert result.embeddings.installed and result.embeddings.size_class is None
-    assert "LLM qwen2:0.5b: installed, 494.03M, tiny" in str(result)
+    assert "LLM qwen2.5:7b: installed, 7.6B, medium" in str(result)
 
 
 def test_check_with_problems(fake_ollama: FakeOllama) -> None:
-    del fake_ollama.models["qwen2:0.5b"]
+    del fake_ollama.models["qwen2.5:7b"]
     chat = ChatboxRAG()
     result = chat.check()
     assert (result.ok, result.llm.installed, result.embeddings.installed) == (False, False, True)

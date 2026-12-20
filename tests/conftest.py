@@ -109,7 +109,11 @@ class FakeOllama:
     """
 
     def __init__(self) -> None:
-        self.models: dict[str, str] = {"nomic-embed-text:latest": "137M", "qwen2:0.5b": "494.03M"}
+        self.models: dict[str, str] = {
+            "nomic-embed-text:latest": "137M",
+            "qwen2.5:7b": "7.6B",
+            "qwen2:0.5b": "494.03M",
+        }
         self.down = False
         self.context_length: int | None = 2048
         self.embed_error: Exception | None = None
