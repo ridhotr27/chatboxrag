@@ -31,6 +31,17 @@ class HistoryError(ChatboxRAGError):
     """
 
 
+class TableError(ChatboxRAGError):
+    """A table file cannot be read, is too big, or a stored table file is damaged or hostile.
+
+    The message names the file, table, column or line, never the value of a cell.
+    """
+
+
+class ExtraNotInstalledError(ChatboxRAGError, ImportError):
+    """Tables need the optional ``[tables]`` extra, which is not installed."""
+
+
 class IndexFormatError(ChatboxRAGError):
     """A saved index folder or ``.rag`` file is damaged, hostile, too big or not understood.
 

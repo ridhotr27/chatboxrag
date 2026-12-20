@@ -37,12 +37,25 @@ import chatboxrag
 from chatboxrag.chunking import Chunk, ParentRecord
 from chatboxrag.errors import IndexFormatError
 from chatboxrag.loaders import LoadedPDF, Page
+from chatboxrag.tables import (
+    COLUMN_TYPE,
+    MAX_COLUMN_NAME,
+    MAX_COLUMNS,
+    MAX_EXPORT_ROWS,
+    MAX_TABLES,
+    TABLE_NAME,
+    VALUE_CHARS,
+    VALUES_PER_COLUMN,
+    TableRecord,
+)
 from chatboxrag.types import (
     IndexSummary,
     Route,
     RouteDecision,
     RouteSource,
     SavedDocument,
+    TableInfo,
+    TableSummary,
     Turn,
     TurnSource,
 )
@@ -59,9 +72,15 @@ VECTORS = "vectors.f32"
 PARENTS = "parents.jsonl"
 PROMPTS = "prompts.json"
 DATA_MEMBERS = (PAGES, CHUNKS, VECTORS, PARENTS, PROMPTS)
-KNOWN_NAMES = frozenset((FOLDER_META, ZIP_META, *DATA_MEMBERS))
+TABLES_JSON = "tables.json"
+TABLES_DB = "tables.duckdb"  # only in a save folder
+# What a save folder can hold (history.sqlite is handled by history.py).
+FOLDER_MEMBERS = (*DATA_MEMBERS, TABLES_JSON, TABLES_DB)
+KNOWN_NAMES = frozenset((FOLDER_META, ZIP_META, *FOLDER_MEMBERS))
 # Only in a .rag file (format version 2); a save folder has history.sqlite (history.py).
 HISTORY_LINES = "history.jsonl"
+# Only in a .rag file: one member per table, the only names with a folder in them.
+TABLE_MEMBER = re.compile(rf"tables/({TABLE_NAME.pattern})\.parquet")
 
 _HASH = re.compile(r"[0-9a-f]{64}")
 _BLOCK = 1 << 20
@@ -83,6 +102,8 @@ class Limits:
     max_vector_bytes: int = 256 << 20  # 256 MiB
     max_meta_bytes: int = 1 << 20  # manifest and prompts, each
     max_history_bytes: int = 64 << 20  # 64 MiB
+    max_table_list_bytes: int = 64 << 20  # tables.json
+    max_tables_bytes: int = 2 << 30  # 2 GiB of table data; not part of max_total_bytes
     max_chunks: int = 2_000_000
     max_dimension: int = 8192
     max_line_bytes: int = 4 << 20
@@ -97,6 +118,7 @@ def make_limits(
     max_vector_bytes: int | None = None,
     max_chunks: int | None = None,
     max_history_bytes: int | None = None,
+    max_tables_bytes: int | None = None,
 ) -> Limits:
     """The default limits with any of these size limits replaced."""
     base = Limits()
@@ -106,6 +128,7 @@ def make_limits(
         "max_vector_bytes": max_vector_bytes,
         "max_chunks": max_chunks,
         "max_history_bytes": max_history_bytes,
+        "max_tables_bytes": max_tables_bytes,
     }
     for name, value in values.items():
         if value is not None and (
@@ -132,6 +155,11 @@ class IndexData:
     prompts: dict[str, Any] | None = None
     current: dict[str, Any] | None = None
     history: list[Turn] | None = None  # .rag files only; None is "not included"
+    tables: list[TableRecord] | None = None  # None is "not included"
+    # To write: the closed files with the table data, by member name.
+    table_files: dict[str, Path] = field(default_factory=dict)
+    # As read: the SHA-256 and size of those members.
+    table_members: dict[str, tuple[str, int]] = field(default_factory=dict)
 
 
 class Source(Protocol):
@@ -171,10 +199,20 @@ def _line(obj: Mapping[str, Any]) -> bytes:
     return json.dumps(obj, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n"
 
 
-def encode(data: IndexData, meta_name: str) -> Iterator[tuple[str, bytes]]:
+def file_digest(stream: BinaryIO) -> tuple[str, int]:
+    """SHA-256 and size of a stream, read in blocks."""
+    digest, size = hashlib.sha256(), 0
+    while block := stream.read(_BLOCK):
+        digest.update(block)
+        size += len(block)
+    return digest.hexdigest(), size
+
+
+def encode(data: IndexData, meta_name: str) -> Iterator[tuple[str, bytes | Path]]:
     """Yield ``(member name, bytes)`` for every member, the metadata file last.
 
-    One member is built at a time, so memory stays near the size of the largest one.
+    One member is built at a time, so memory stays near the size of the largest one. Table
+    data is given as the path of a file to copy, because it can be very large.
     The metadata lists the SHA-256 and size of every other member.
     """
     members: dict[str, dict[str, Any]] = {}
@@ -231,6 +269,14 @@ def encode(data: IndexData, meta_name: str) -> Iterator[tuple[str, bytes]]:
     in_zip = meta_name == ZIP_META
     if in_zip and data.history is not None:
         yield emit(HISTORY_LINES, b"".join(_line(_turn_row(turn)) for turn in data.history))
+    if data.tables is not None:
+        rows = [_table_row(record, with_values=not in_zip) for record in data.tables]
+        yield emit(TABLES_JSON, json.dumps(rows, ensure_ascii=True).encode("ascii"))
+        for name, path in data.table_files.items():
+            with open(path, "rb") as stream:
+                digest, size = file_digest(stream)
+            members[name] = {"sha256": digest, "size": size}
+            yield name, path
 
     docs = []
     for doc in sorted(data.documents, key=lambda d: (d.file, d.file_hash)):
@@ -257,7 +303,11 @@ def encode(data: IndexData, meta_name: str) -> Iterator[tuple[str, bytes]]:
         "n_parents": len(data.parents),
         "n_pages": sum(d["n_pages"] for d in docs),
         "members": members,
-        "includes": {"prompts": data.prompts is not None, "settings": data.current is not None},
+        "includes": {
+            "prompts": data.prompts is not None,
+            "settings": data.current is not None,
+            "tables": data.tables is not None,
+        },
     }
     if data.current is not None:
         meta["current"] = data.current
@@ -269,6 +319,22 @@ def encode(data: IndexData, meta_name: str) -> Iterator[tuple[str, bytes]]:
                 "n_turns": len(data.history),
             }
     yield meta_name, json.dumps(meta, ensure_ascii=True, indent=2).encode("ascii")
+
+
+def _table_row(record: TableRecord, *, with_values: bool) -> dict[str, Any]:
+    info = record.info
+    row: dict[str, Any] = {
+        "name": info.name,
+        "file": info.file,
+        "sheet": info.sheet,
+        "file_hash": info.file_hash,
+        "n_rows": info.n_rows,
+        "columns": [list(column) for column in info.columns],
+        "size_bytes": info.size_bytes,
+    }
+    if with_values:
+        row["values"] = record.values
+    return row
 
 
 def _turn_row(turn: Turn) -> dict[str, Any]:
@@ -303,6 +369,8 @@ def select_documents(data: IndexData, file_hashes: set[str]) -> IndexData:
         library_version=data.library_version,
         prompts=data.prompts,
         current=data.current,
+        tables=data.tables,
+        table_files=data.table_files,
     )
 
 
@@ -491,7 +559,26 @@ def _limit_for(name: str, limits: Limits) -> int:
         return limits.max_meta_bytes
     if name == HISTORY_LINES:
         return limits.max_history_bytes
+    if name == TABLES_JSON:
+        return limits.max_table_list_bytes
+    if _is_table_data(name):
+        return limits.max_tables_bytes
     return limits.max_text_bytes
+
+
+def _is_table_data(name: str) -> bool:
+    return name == TABLES_DB or TABLE_MEMBER.fullmatch(name) is not None
+
+
+def _allowed_member(name: str, meta_name: str, version: int = FORMAT_VERSION) -> bool:
+    """Whether this kind of index file can hold a member with this name."""
+    if name in DATA_MEMBERS:
+        return True
+    if version < 2:
+        return False
+    if meta_name == ZIP_META:
+        return name in (HISTORY_LINES, TABLES_JSON) or TABLE_MEMBER.fullmatch(name) is not None
+    return name in (TABLES_JSON, TABLES_DB)
 
 
 def check_container(source: Source, limits: Limits, meta_name: str) -> Meta:
@@ -503,11 +590,8 @@ def check_container(source: Source, limits: Limits, meta_name: str) -> Meta:
     names = source.names()
     if len(names) != len(set(names)):
         raise IndexFormatError("the file lists the same member name twice.")
-    allowed = KNOWN_NAMES - ({FOLDER_META, ZIP_META} - {meta_name})
-    if meta_name == ZIP_META:
-        allowed |= {HISTORY_LINES}
     for name in names:
-        if name not in allowed:
+        if name != meta_name and not _allowed_member(name, meta_name):
             raise IndexFormatError(f"unknown member in the file (name of {len(name)} characters).")
     if meta_name not in names:
         raise IndexFormatError(f"{meta_name} is missing: this is not a saved ChatboxRAG index.")
@@ -527,12 +611,17 @@ def check_container(source: Source, limits: Limits, meta_name: str) -> Meta:
         "prompts": PROMPTS in declared,
         "settings": meta.current is not None,
         "history": HISTORY_LINES in declared,
+        "tables": TABLES_JSON in declared,
     }:
         raise IndexFormatError(f"{meta_name} says what it includes, but the content differs.")
     if (HISTORY_LINES in declared) != (meta.history is not None):
         raise IndexFormatError(f"{meta_name} must give the history counts exactly when it has one.")
     if (PARENTS in declared) != (meta.n_parents > 0):
         raise IndexFormatError(f"{PARENTS} must exist exactly when the index has parents.")
+
+    table_data = {name for name in declared if _is_table_data(name)}
+    if table_data and TABLES_JSON not in declared:
+        raise IndexFormatError(f"the file has table data but no {TABLES_JSON}.")
 
     sizes: dict[str, int] = {}
     for name in sorted(declared):
@@ -554,9 +643,14 @@ def check_container(source: Source, limits: Limits, meta_name: str) -> Meta:
                     "this looks like a compression bomb."
                 )
         sizes[name] = size
-    if sum(sizes.values()) > limits.max_total_bytes:
+    tables_size = sum(sizes[name] for name in table_data)
+    if tables_size > limits.max_tables_bytes:
         raise IndexFormatError(
-            f"the members add up to {sum(sizes.values())} bytes; "
+            f"the tables add up to {tables_size} bytes; the limit is {limits.max_tables_bytes}."
+        )
+    if sum(sizes.values()) - tables_size > limits.max_total_bytes:
+        raise IndexFormatError(
+            f"the members add up to {sum(sizes.values()) - tables_size} bytes; "
             f"the limit is {limits.max_total_bytes}."
         )
     if sizes[VECTORS] != meta.n_chunks * meta.dimension * 4:
@@ -648,7 +742,7 @@ def _parse_meta(raw: dict[str, Any], limits: Limits, where: str) -> Meta:
     members: dict[str, tuple[str, int]] = {}
     declared = _need(raw, "members", dict, where)
     for name, entry in declared.items():
-        if name not in DATA_MEMBERS and not (with_history and name == HISTORY_LINES):
+        if not _allowed_member(name, where, version):
             raise IndexFormatError(
                 f"{where} lists an unknown member (name of {len(str(name))} characters)."
             )
@@ -685,22 +779,26 @@ def _parse_meta(raw: dict[str, Any], limits: Limits, where: str) -> Meta:
         current=_parse_current(
             raw.get("current"), f"{where} current", restricted=where == ZIP_META
         ),
-        includes=_parse_includes(raw.get("includes"), where, with_history),
+        includes=_parse_includes(raw.get("includes"), where, with_history, version),
         history=history,
     )
 
 
-def _parse_includes(value: Any, where: str, with_history: bool) -> dict[str, bool] | None:
+def _parse_includes(
+    value: Any, where: str, with_history: bool, version: int
+) -> dict[str, bool] | None:
     """What the file says it contains besides the documents (checked against reality later)."""
     if value is None:
         return None
     if not isinstance(value, dict):
         raise IndexFormatError(f"{where} includes must be an object.")
-    _only(value, {"prompts", "settings"} | ({"history"} if with_history else set()), where)
+    optional = ({"history"} if with_history else set()) | ({"tables"} if version >= 2 else set())
+    _only(value, {"prompts", "settings"} | optional, where)
     out = {
         key: bool(_need(value, key, bool, f"{where} includes")) for key in ("prompts", "settings")
     }
-    out["history"] = "history" in value and bool(_need(value, "history", bool, f"{where} includes"))
+    for key in ("history", "tables"):
+        out[key] = key in value and bool(_need(value, key, bool, f"{where} includes"))
     return out
 
 
@@ -841,6 +939,100 @@ def _parse_route(value: Any, where: str) -> Route:
         decided_by=decided_by,
         reason=_need(value, "reason", str, where, max_len=10_000),
     )
+
+
+_TABLE_KEYS = {"name", "file", "sheet", "file_hash", "n_rows", "columns", "size_bytes"}
+
+
+def _parse_tables(data: bytes, limits: Limits, meta_name: str) -> list[TableRecord]:
+    """``tables.json``: the tables the data files must hold."""
+    in_zip = meta_name == ZIP_META
+    rows = _json(data, TABLES_JSON)
+    if not isinstance(rows, list) or len(rows) > MAX_TABLES:
+        raise IndexFormatError(f"{TABLES_JSON} must be a list of at most {MAX_TABLES} tables.")
+    records: list[TableRecord] = []
+    for number, row in enumerate(rows, start=1):
+        where = f"{TABLES_JSON} table {number}"
+        if not isinstance(row, dict):
+            raise IndexFormatError(f"{where} must be an object.")
+        _only(row, _TABLE_KEYS if in_zip else _TABLE_KEYS | {"values"}, where)
+        name = _need(row, "name", str, where)
+        if not TABLE_NAME.fullmatch(name):
+            raise IndexFormatError(f"{where}: the name is not a valid table name.")
+        columns: list[tuple[str, str]] = []
+        for column in _need(row, "columns", list, where):
+            if (
+                not isinstance(column, list)
+                or len(column) != 2
+                or not all(isinstance(part, str) for part in column)
+                or not 1 <= len(column[0]) <= MAX_COLUMN_NAME
+                or not column[0].isprintable()
+                or not COLUMN_TYPE.fullmatch(column[1])
+            ):
+                raise IndexFormatError(f"{where}: a column needs a name and an allowed type.")
+            columns.append((column[0], column[1]))
+        if not 1 <= len(columns) <= MAX_COLUMNS:
+            raise IndexFormatError(f"{where} must have 1 to {MAX_COLUMNS} columns.")
+        if len({column.casefold() for column, _ in columns}) != len(columns):
+            raise IndexFormatError(f"{where} has two columns with the same name.")
+        info = TableInfo(
+            name=name,
+            file=_file_name(_need(row, "file", str, where, max_len=255), where),
+            sheet=None
+            if _is_null(row, "sheet", where)
+            else _need(row, "sheet", str, where, max_len=255),
+            file_hash=_hash(_need(row, "file_hash", str, where), where),
+            n_rows=_need(row, "n_rows", int, where, lo=0),
+            columns=columns,
+            size_bytes=_need(row, "size_bytes", int, where, lo=0),
+        )
+        values = {} if in_zip else _parse_values(_need(row, "values", dict, where), columns, where)
+        records.append(TableRecord(info, values))
+    if len({record.info.name for record in records}) != len(records):
+        raise IndexFormatError(f"{TABLES_JSON} lists a table twice.")
+    if in_zip and sum(record.info.n_rows for record in records) > MAX_EXPORT_ROWS:
+        raise IndexFormatError(f"the tables have more than {MAX_EXPORT_ROWS} rows.")
+    return records
+
+
+def _parse_values(
+    value: dict[str, Any], columns: list[tuple[str, str]], where: str
+) -> dict[str, list[str]]:
+    text_columns = {name for name, kind in columns if kind == "VARCHAR"}
+    for column, values in value.items():
+        if (
+            column not in text_columns
+            or not isinstance(values, list)
+            or len(values) > VALUES_PER_COLUMN
+            or not all(isinstance(v, str) and len(v) <= VALUE_CHARS for v in values)
+        ):
+            raise IndexFormatError(f"{where}: field 'values' is malformed.")
+    return value
+
+
+def _read_tables(
+    source: Source, limits: Limits, meta: Meta, meta_name: str
+) -> tuple[list[TableRecord], dict[str, tuple[str, int]]]:
+    """The listed tables, and the members with their data after checking the checksums."""
+    data = read_member(source, TABLES_JSON, limits.max_table_list_bytes)
+    _verify(TABLES_JSON, data, meta)
+    records = _parse_tables(data, limits, meta_name)
+    if meta_name == ZIP_META:
+        expected = {f"tables/{record.info.name}.parquet" for record in records}
+    else:
+        expected = {TABLES_DB} if records else set()
+    found = {name: entry for name, entry in meta.members.items() if _is_table_data(name)}
+    if set(found) != expected:
+        raise IndexFormatError(f"the table data does not match the tables in {TABLES_JSON}.")
+    for name, entry in found.items():
+        try:
+            with source.open(name) as stream:
+                digest = file_digest(stream)
+        except _READ_ERRORS as exc:
+            raise IndexFormatError(f"{name} could not be read; it is damaged.") from exc
+        if digest != entry:
+            raise IndexFormatError(f"{name} does not match its checksum; it is damaged or edited.")
+    return records, found
 
 
 def decode(source: Source, limits: Limits, meta_name: str) -> IndexData:
@@ -991,6 +1183,11 @@ def _decode(
         _verify(HISTORY_LINES, history_data, meta)
         history = _parse_history(history_data, limits, meta.history)
 
+    tables: list[TableRecord] | None = None
+    table_members: dict[str, tuple[str, int]] = {}
+    if TABLES_JSON in meta.members:
+        tables, table_members = _read_tables(source, limits, meta, meta_name)
+
     documents = [
         LoadedPDF(
             file=d.file,
@@ -1015,6 +1212,8 @@ def _decode(
         prompts=prompts,
         current=meta.current,
         history=history,
+        tables=tables,
+        table_members=table_members,
     )
     return data, meta
 
@@ -1081,4 +1280,7 @@ def summarize(
         has_history=meta.history is not None,
         n_sessions=meta.history[0] if meta.history else 0,
         n_turns=meta.history[1] if meta.history else 0,
+        tables=[
+            TableSummary(r.info.name, r.info.n_rows, r.info.columns) for r in data.tables or []
+        ],
     )

@@ -36,6 +36,8 @@ HISTORY_TURNS = 3  # earlier turns the model sees
 MAX_HISTORY_TURNS = 20
 REWRITE_FOLLOWUPS = True
 HISTORY_QUESTION_CHARS = 500  # an earlier question is cut at this length in prompts
+MAX_TABLE_BYTES = 1 << 30  # 1 GiB: a bigger table file is refused
+TABLE_WARN_BYTES = 100_000_000  # a table file above this size gives a warning
 
 # parent_child (slice 8: 7e measured 2000/400/top_k 2 as clearly worst, 800/300/top_k 4 best)
 PARENT_CHUNK_SIZE = 800  # the parent; children are what is embedded

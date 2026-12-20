@@ -5,6 +5,7 @@ import logging
 import math
 import statistics
 import sys
+import tempfile
 import time
 import uuid
 import warnings
@@ -44,6 +45,7 @@ from chatboxrag.errors import (
     HistoryError,
     ModelError,
     ModelNotInstalledError,
+    TableError,
     did_you_mean,
 )
 from chatboxrag.evaluate import (
@@ -58,8 +60,8 @@ from chatboxrag.evaluate import (
     set_values,
     unique_labels,
 )
-from chatboxrag.export import read_rag, write_rag
-from chatboxrag.formats import IndexData, make_limits, select_documents
+from chatboxrag.export import extract_tables, read_rag, write_rag
+from chatboxrag.formats import TABLES_DB, IndexData, make_limits, select_documents
 from chatboxrag.graph import (
     answer_question,
     build_graph,
@@ -106,6 +108,7 @@ from chatboxrag.prompts import (
 )
 from chatboxrag.recommend import detect_language, recommend_settings
 from chatboxrag.store import ChromaStore, plan_add
+from chatboxrag.tables import TableRecord, TableStore, extra_installed, require_extra
 from chatboxrag.types import (
     AddResult,
     Answer,
@@ -119,6 +122,7 @@ from chatboxrag.types import (
     SessionInfo,
     SizeClass,
     Source,
+    TableInfo,
     Turn,
     TurnSource,
 )
@@ -268,6 +272,7 @@ class ChatboxRAG:
         self._store.set_embedding_model(self._embeddings_label)
         self._graph = self._build_graph()
         self._history = HistoryStore()
+        self._tables = TableStore()
         self._session_id: str | None = None  # the current conversation, once there is one
         self._rules: list[str] = []
         self._template = self._settings.prompt_template
@@ -277,9 +282,9 @@ class ChatboxRAG:
         self._check_chunk_size()
 
     def close(self) -> None:
-        """Release the index and the history. Afterwards the object cannot be used.
+        """Release the index, the history and the tables. Afterwards the object cannot be used.
 
-        An index or history that was not saved is lost. Safe to call twice. A ``with`` block
+        What was not saved is lost. Safe to call twice. A ``with`` block
         does this at its end: ``with ChatboxRAG() as rag: ...``.
         """
         if isinstance(self._store, _Closed):
@@ -287,8 +292,10 @@ class ChatboxRAG:
         closed: Any = _Closed()
         store, self._store = self._store, closed
         history, self._history = self._history, closed
+        tables, self._tables = self._tables, closed
         self._graph = closed
         history.close()
+        tables.close()
         store.close()
 
     def __enter__(self) -> "ChatboxRAG":
@@ -985,6 +992,54 @@ class ChatboxRAG:
             self._store.remove(file_hash)
         return bool(hashes)
 
+    # --- tables ----------------------------------------------------------------------
+
+    def add_table(
+        self, path: str | Path, name: str | None = None, sheet: str | None = None
+    ) -> list[TableInfo]:
+        """Store a CSV, Excel (``.xlsx``, ``.xlsm``) or Parquet file as a table.
+
+        Needs the ``[tables]`` extra. The data is copied, so the file is not needed later. The
+        first row of a CSV file or a sheet is the header. Only the values of a workbook are
+        read: a formula gives its saved result, and macros never run. A file of more than
+        100 MB gives a warning, and one above ``max_table_bytes`` is refused.
+
+        Args:
+            path: The file. CSV must be UTF-8.
+            name: Name of the table: lowercase letters, digits and ``_``. ``None`` makes one
+                from the file name (and the sheet name).
+            sheet: Only this sheet of a workbook; ``None`` makes a table of every sheet with data.
+
+        Returns:
+            The new tables. If one cannot be added, none is.
+
+        Raises:
+            ExtraNotInstalledError: The ``[tables]`` extra is not installed.
+            TableError: The file cannot be read completely, or is too big.
+            ConfigError: The name is invalid or taken, or there is no such sheet.
+        """
+        require_extra()
+        added, notes = self._tables.add(Path(path), name, sheet, self._settings.max_table_bytes)
+        for note in notes:
+            warnings.warn(note, UserWarning, stacklevel=2)
+        return added
+
+    @property
+    def tables(self) -> list[str]:
+        """Names of the stored tables, sorted. Needs the ``[tables]`` extra."""
+        require_extra()
+        return self._tables.names()
+
+    def table_info(self) -> list[TableInfo]:
+        """Source, rows and columns of each table, sorted by name."""
+        require_extra()
+        return [record.info for record in self._tables.records()]
+
+    def remove_table(self, name: str) -> bool:
+        """Delete a table. Returns ``False`` if there is none with that name."""
+        require_extra()
+        return self._tables.remove(name)
+
     # --- settings --------------------------------------------------------------------
 
     def get_config(self) -> dict[str, Any]:
@@ -1109,7 +1164,8 @@ class ChatboxRAG:
         """Write the index to a folder (SPEC §11); ``ChatboxRAG.load`` reads it back.
 
         The folder holds the document text, the chunks, the vectors, the prompt rules and the
-        current settings in plain files (JSON, JSON lines and raw float32 numbers). Anyone who
+        current settings in plain files (JSON, JSON lines and raw float32 numbers), and the
+        tables in a DuckDB file. Anyone who
         can read it can read your documents. A ``base_url`` is never written. A stale index is
         saved with both the settings it was built with and the current ones, so it is still
         stale after loading. The folder is written aside and renamed into place, so a failure
@@ -1128,10 +1184,14 @@ class ChatboxRAG:
             IndexExistsError: The path exists and ``overwrite`` is false.
             ConfigError: ``overwrite`` is true but the path is not a save folder.
             HistoryError: A history to keep or add cannot be read; nothing was changed.
+            TableError: The tables cannot be read; nothing was changed.
         """
-        write_folder(
-            path, self._index_data(), overwrite, self._history if include_history else None
-        )
+        data = self._index_data()
+        if records := self._tables.records():
+            data.tables = records
+            data.table_files = {TABLES_DB: self._tables.database()}
+        write_folder(path, data, overwrite, self._history if include_history else None)
+        self._tables.saved_to(Path(path) / TABLES_DB)
         if include_history:
             old, self._history = self._history, HistoryStore(Path(path) / HISTORY_FILE)
             old.close()
@@ -1144,6 +1204,7 @@ class ChatboxRAG:
         include_prompts: bool = False,
         include_settings: bool = False,
         include_history: bool = False,
+        include_tables: bool = False,
         overwrite: bool = False,
     ) -> None:
         """Write the index (or some of its documents) to one ``.rag`` file (SPEC §12).
@@ -1164,6 +1225,7 @@ class ChatboxRAG:
                 in use (never connection settings).
             include_history: Also write the chat history: every stored question and answer, in
                 plain text. Not possible together with ``files``.
+            include_tables: Also write every table, also when ``files`` selects documents.
             overwrite: Replace an existing ``.rag`` file made by ``export()``.
 
         Raises:
@@ -1171,7 +1233,11 @@ class ChatboxRAG:
                 ``include_history``, or the path exists and is not a ``.rag`` file.
             IndexExistsError: The path exists and ``overwrite`` is false.
             HistoryError: The history cannot be read.
+            ExtraNotInstalledError: ``include_tables`` without the ``[tables]`` extra.
+            TableError: The tables cannot be read, or have too many rows for a ``.rag`` file.
         """
+        if include_tables:
+            require_extra()
         if include_history and files is not None:
             raise ConfigError(
                 "include_history=True needs the whole index: earlier answers can quote documents "
@@ -1201,7 +1267,14 @@ class ChatboxRAG:
             if not wanted:
                 raise ConfigError("files is empty: name at least one indexed file, or use None.")
             data = select_documents(data, {known[name] for name in wanted})
-        write_rag(path, data, overwrite)
+        if not include_tables:
+            write_rag(path, data, overwrite)
+            return
+        with tempfile.TemporaryDirectory(prefix="chatboxrag-export-") as folder:
+            parquet = self._tables.export_parquet(Path(folder))
+            data.tables = self._tables.records()
+            data.table_files = {f"tables/{name}.parquet": file for name, file in parquet.items()}
+            write_rag(path, data, overwrite)
 
     def import_file(
         self,
@@ -1216,14 +1289,17 @@ class ChatboxRAG:
         max_vector_bytes: int | None = None,
         max_chunks: int | None = None,
         max_history_bytes: int | None = None,
+        max_tables_bytes: int | None = None,
     ) -> list[AddResult]:
-        """Add the documents of a ``.rag`` file to this index (SPEC §12).
+        """Add the documents and tables of a ``.rag`` file to this index (SPEC §12).
 
-        The file is untrusted: it is read without extracting anything and checked fully (see
-        ``export.py``); the limits can be raised with the ``max_*`` arguments. Nothing is
-        changed unless everything is valid. If the file contains prompt rules, a template or
-        settings, they are applied and announced with a warning that says exactly what was
-        loaded. Uses this object's own ``base_url`` (a file never carries one).
+        The file is untrusted: it is checked fully, and only tables are ever extracted, to a
+        private temporary folder (see ``export.py``); the limits can be raised with the ``max_*``
+        arguments. Nothing is changed unless everything is valid. If the file contains prompt
+        rules, a template or settings, they are applied and announced with a warning that says
+        exactly what was loaded. Uses this object's own ``base_url`` (a file never carries one).
+        Tables in the file are added too, with a warning that lists them. Without the
+        ``[tables]`` extra they are left out, and the warning says so.
 
         Args:
             path: The ``.rag`` file.
@@ -1231,7 +1307,8 @@ class ChatboxRAG:
                 again with this object's model (needs that model; the old vectors are dropped).
             replace: Replace documents that are already indexed (the same content, or another
                 version under the same name). Without it, known content is skipped and a
-                different document with the same name raises ``ConfigError``.
+                different document with the same name raises ``ConfigError``. The same holds
+                for tables.
             progress: As for ``add()`` (used only with ``reembed``).
             include_history: Also add the chat history in the file, as new conversations (the
                 current one stays the same). Conversations already stored here are skipped. A
@@ -1241,6 +1318,7 @@ class ChatboxRAG:
             max_vector_bytes: Replaces the limit on the vectors file.
             max_chunks: Replaces the limit on the number of chunks.
             max_history_bytes: Replaces the limit on the chat history.
+            max_tables_bytes: Replaces the limit on the table data, packed and unpacked.
 
         Returns:
             One result per document in the file.
@@ -1251,13 +1329,19 @@ class ChatboxRAG:
             ConfigError: The index is stale, its chunking differs from the file's, a name
                 clash, or ``include_history`` while history is off.
             HistoryError: The history cannot be written; no document was added.
+            TableError: A table is not what the file says; nothing was added.
         """
         if include_history and not self._settings.history:
             raise ConfigError(
                 "include_history=True needs history; turn it on with configure(history=True)."
             )
         limits = make_limits(
-            max_total_bytes, max_text_bytes, max_vector_bytes, max_chunks, max_history_bytes
+            max_total_bytes,
+            max_text_bytes,
+            max_vector_bytes,
+            max_chunks,
+            max_history_bytes,
+            max_tables_bytes,
         )
         callback = make_progress(progress)
         data = read_rag(path, limits)
@@ -1325,6 +1409,8 @@ class ChatboxRAG:
             drop = outdated - {d.file_hash for d in todo}
             steps = [(p.file, p.file_hash, p.status, p.indexed_as) for p in plan]
         rules, template, config = self._import_extras(data)
+        new_tables = data.tables if data.tables and extra_installed() else []
+        new_tables = self._tables.plan_import(new_tables, replace)
 
         by_hash: dict[str, list[int]] = {}
         for i, chunk in enumerate(data.chunks):
@@ -1337,15 +1423,23 @@ class ChatboxRAG:
         else:
             vectors = [data.vectors[by_hash[d.file_hash]].tolist() for d in todo]
 
+        with tempfile.TemporaryDirectory(prefix="chatboxrag-import-") as folder:
+            wanted = {f"tables/{record.info.name}.parquet" for record in new_tables}
+            members = {name: m for name, m in data.table_members.items() if name in wanted}
+            parquet = extract_tables(path, members, Path(folder)) if members else {}
+            staged = self._tables.stage_import(new_tables, parquet, limits.max_tables_bytes)
+
         # --- commit: everything above was checked ---------------------------------------
         was_empty = self._store.count() == 0
         added = [d.file_hash for d in todo if d.file_hash not in old_hashes]
         imported = ImportedHistory([], 0, 0)
+        added_tables: list[str] = []
         try:
             for doc, chunks, vecs in zip(todo, groups, vectors, strict=True):
                 self._store.add(chunks, vecs, [doc])
             if include_history and data.history:
                 imported = self._history.import_sessions(data.history)
+            added_tables = self._tables.commit_import(staged)
             for file_hash in drop:
                 self._store.remove(file_hash)
             if was_empty and data.chunks:
@@ -1357,6 +1451,10 @@ class ChatboxRAG:
             with contextlib.suppress(HistoryError):
                 for session_id in imported.session_ids:
                     self._history.clear(session_id)
+            self._tables.discard_import(staged)
+            with contextlib.suppress(TableError):
+                for name in added_tables:
+                    self._tables.remove(name)
             raise
         counts = {doc.file_hash: doc.n_chunks for doc in self._store.documents()}
         results = [
@@ -1365,6 +1463,8 @@ class ChatboxRAG:
         ]
         self._apply_import_extras(rules, template, config)
         self._report_import_history(data, include_history, imported)
+        if data.tables:
+            self._report_import_tables(data.tables, [record.info.name for record in new_tables])
         self._warn_stale(stacklevel=3)
         return results
 
@@ -1385,6 +1485,24 @@ class ChatboxRAG:
                 f"were imported from this file; {imported.n_skipped} already stored here were "
                 "skipped. Use sessions() to see them and clear_history() to delete them."
             )
+        warnings.warn(message, UserWarning, stacklevel=3)
+
+    @staticmethod
+    def _report_import_tables(records: list[TableRecord], added: list[str]) -> None:
+        """Say which tables of an imported file were added."""
+        names = [record.info.name for record in records]
+        if not extra_installed():
+            message = (
+                f"this file contains {len(names)} table(s) that were NOT imported "
+                f"({', '.join(names)}): the [tables] extra is missing. Run pip install "
+                "'chatboxrag[tables]' and import the file again."
+            )
+        else:
+            message = f"{len(added)} table(s) were imported from this file"
+            message += f": {', '.join(added)}." if added else "."
+            if len(added) < len(names):
+                message += f" {len(names) - len(added)} already stored here were skipped."
+            message += " Use table_info() to see them and remove_table() to delete them."
         warnings.warn(message, UserWarning, stacklevel=3)
 
     def _check_new_vectors(self, vectors: list[list[list[float]]]) -> None:
@@ -1467,6 +1585,7 @@ class ChatboxRAG:
         max_text_bytes: int | None = None,
         max_vector_bytes: int | None = None,
         max_chunks: int | None = None,
+        max_tables_bytes: int | None = None,
         **settings: Any,
     ) -> "ChatboxRAG":
         """Reopen an index written by ``save()``.
@@ -1488,14 +1607,26 @@ class ChatboxRAG:
         Raises:
             IndexFormatError: Missing, damaged, edited, over a limit or not understood.
             HistoryError: History is on and the history file in the folder cannot be used.
+            ExtraNotInstalledError: The folder has tables and the ``[tables]`` extra is missing.
+            TableError: The table file holds anything but the listed tables.
             EmbeddingMismatchError: The index was built with a ready-made embeddings object
                 that cannot be recreated and a different model was asked for.
             ConfigError: A saved or overridden setting is invalid, or ``embeddings`` is needed.
         """
-        limits = make_limits(max_total_bytes, max_text_bytes, max_vector_bytes, max_chunks)
-        chat = cls._from_data(
-            read_folder(path, limits), llm, embeddings, base_url, prompts, settings
+        limits = make_limits(
+            max_total_bytes,
+            max_text_bytes,
+            max_vector_bytes,
+            max_chunks,
+            max_tables_bytes=max_tables_bytes,
         )
+        data = read_folder(path, limits)
+        # Without the extra this raises: going on without the tables would lose them at the
+        # next save().
+        tables = TableStore.open_saved(Path(path) / TABLES_DB, data.tables) if data.tables else None
+        chat = cls._from_data(data, llm, embeddings, base_url, prompts, settings)
+        if tables is not None:
+            chat._tables = tables
         chat._history.close()
         chat._history = HistoryStore(Path(path) / HISTORY_FILE)
         if chat._settings.history:

@@ -9,6 +9,7 @@ from chatboxrag.errors import (
     EmbeddingMismatchError,
     EmptyPDFError,
     EncryptedPDFError,
+    ExtraNotInstalledError,
     HistoryError,
     IndexExistsError,
     IndexFormatError,
@@ -17,6 +18,7 @@ from chatboxrag.errors import (
     ModelNotInstalledError,
     OllamaUnreachableError,
     PDFNotFoundError,
+    TableError,
 )
 from chatboxrag.loaders import Page
 from chatboxrag.models import installed_models
@@ -40,6 +42,8 @@ from chatboxrag.types import (
     SavedDocument,
     SessionInfo,
     Source,
+    TableInfo,
+    TableSummary,
     Turn,
     TurnSource,
 )
@@ -68,6 +72,7 @@ __all__ = [
     "EncryptedPDFError",
     "EvalReport",
     "EvalResult",
+    "ExtraNotInstalledError",
     "HistoryError",
     "InvalidPDFError",
     "ModelError",
@@ -84,6 +89,9 @@ __all__ = [
     "SavedDocument",
     "SessionInfo",
     "Source",
+    "TableError",
+    "TableInfo",
+    "TableSummary",
     "TextChunk",
     "Turn",
     "TurnSource",

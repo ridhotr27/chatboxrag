@@ -31,6 +31,7 @@ from chatboxrag.recommend import (
     HISTORY_TURNS,
     KEEP_ALIVE,
     MAX_HISTORY_TURNS,
+    MAX_TABLE_BYTES,
     MAX_TOKENS,
     METHOD_DEFAULTS,
     NUM_CTX,
@@ -86,6 +87,7 @@ class RAGConfig:
             answers every question on its own.
         rewrite_followups: Let the model rewrite a follow-up question so that search can
             understand it (one extra call); off searches for the previous question plus this one.
+        max_table_bytes: ``add_table()`` refuses a bigger file.
     """
 
     chunk_size: int | None = None
@@ -113,6 +115,7 @@ class RAGConfig:
     history: bool | None = None
     history_turns: int | None = None
     rewrite_followups: bool | None = None
+    max_table_bytes: int | None = None
 
     def __post_init__(self) -> None:
         """Reject values that can never work.
@@ -122,7 +125,7 @@ class RAGConfig:
         Raises:
             ConfigError: A setting has the wrong type or is out of range.
         """
-        for name in ("top_k", "num_ctx", "max_tokens"):
+        for name in ("top_k", "num_ctx", "max_tokens", "max_table_bytes"):
             _check_whole(name, getattr(self, name), 1)
         if self.seed is not None:
             _check_whole("seed", self.seed, None)
@@ -268,6 +271,7 @@ class Settings:
     history: bool
     history_turns: int
     rewrite_followups: bool
+    max_table_bytes: int
 
 
 def resolve(config: RAGConfig) -> Settings:
@@ -291,6 +295,9 @@ def resolve(config: RAGConfig) -> Settings:
         history_turns=HISTORY_TURNS if config.history_turns is None else config.history_turns,
         rewrite_followups=(
             REWRITE_FOLLOWUPS if config.rewrite_followups is None else config.rewrite_followups
+        ),
+        max_table_bytes=(
+            MAX_TABLE_BYTES if config.max_table_bytes is None else config.max_table_bytes
         ),
     )
 
@@ -403,6 +410,7 @@ def settings_values(settings: Settings, chunker_name: str) -> dict[str, Any]:
         "history": settings.history,
         "history_turns": settings.history_turns,
         "rewrite_followups": settings.rewrite_followups,
+        "max_table_bytes": settings.max_table_bytes,
     }
 
 
@@ -475,6 +483,7 @@ _GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     ("History", ("history", "history_turns", "rewrite_followups")),
+    ("Tables", ("max_table_bytes",)),
 )
 
 

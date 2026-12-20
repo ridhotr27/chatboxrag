@@ -120,6 +120,38 @@ class Turn:
 
 
 @dataclass(frozen=True)
+class TableInfo:
+    """One stored table.
+
+    Attributes:
+        name: Its name in the index.
+        file: Name of the file it was read from.
+        sheet: The sheet of the workbook; ``None`` for other files.
+        file_hash: SHA-256 of that file.
+        n_rows: Number of rows, without the header.
+        columns: Name and DuckDB type of each column.
+        size_bytes: Size of the source file.
+    """
+
+    name: str
+    file: str
+    sheet: str | None
+    file_hash: str
+    n_rows: int
+    columns: list[tuple[str, str]]
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class TableSummary:
+    """One table in a saved folder or ``.rag`` file."""
+
+    name: str
+    n_rows: int
+    columns: list[tuple[str, str]]
+
+
+@dataclass(frozen=True)
 class SessionInfo:
     """One conversation in the history.
 
@@ -391,6 +423,7 @@ class IndexSummary:
         has_history: Whether the folder holds a chat history.
         n_sessions: Conversations in it.
         n_turns: Stored questions in it.
+        tables: The tables in it, with their columns.
     """
 
     path: str
@@ -415,6 +448,7 @@ class IndexSummary:
     has_history: bool = False
     n_sessions: int = 0
     n_turns: int = 0
+    tables: list[TableSummary] = field(default_factory=list)
 
     def __str__(self) -> str:
         """Readable text without any document text."""
@@ -437,6 +471,12 @@ class IndexSummary:
             lines.append(
                 f"    - {_show(doc.file, 120)}  {doc.file_hash[:12]}  "
                 f"{doc.n_pages}/{doc.page_count} pages, {doc.n_chunks} chunks{parents}"
+            )
+        for table in self.tables:
+            shown = ", ".join(name for name, _ in table.columns)
+            lines.append(
+                f"  table {_show(table.name)}: {table.n_rows:,} rows, "
+                f"{len(table.columns)} columns ({_show(shown, 200)})"
             )
         if self.has_prompts:
             lines.append(f"  prompt rules: {len(self.prompt_rules)}")

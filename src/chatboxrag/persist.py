@@ -1,10 +1,11 @@
 """Save folders (SPEC §11): atomic writing, safe reading, and ``inspect_index``.
 
 A folder holds ``index.json``, ``pages.jsonl``, ``chunks.jsonl``, ``vectors.f32``,
-``parents.jsonl`` (``parent_child`` only) and ``prompts.json``; the format code is in
-``formats.py``. ``history.sqlite`` can be next to them (``history.py``). The files contain
-document text in plain form: protect the folder like the documents. Reading applies the
-same hostile-file checks as importing a ``.rag`` file.
+``parents.jsonl`` (``parent_child`` only), ``prompts.json``, and ``tables.json`` with
+``tables.duckdb`` when there are tables; the format code is in ``formats.py``. ``history.sqlite``
+can be next to them (``history.py``). The files contain document text in plain form: protect the
+folder like the documents. Reading applies the same hostile-file checks as importing a ``.rag``
+file.
 """
 
 import json
@@ -23,7 +24,7 @@ from chatboxrag import formats
 from chatboxrag.errors import ConfigError, HistoryError, IndexExistsError, IndexFormatError
 from chatboxrag.export import inspect_rag
 from chatboxrag.formats import (
-    DATA_MEMBERS,
+    FOLDER_MEMBERS,
     FOLDER_META,
     FORMAT_NAME,
     KNOWN_NAMES,
@@ -48,7 +49,7 @@ class FolderSource:
     def names(self) -> list[str]:
         """Known member names that exist; other files in the folder are ignored."""
         found = []
-        for name in (FOLDER_META, *DATA_MEMBERS):
+        for name in (FOLDER_META, *FOLDER_MEMBERS):
             member = self._root / name
             if not os.path.lexists(member):
                 continue
@@ -177,10 +178,14 @@ def _add_late_turns(old: Path, new: Path) -> bool:
     return True
 
 
-def _write_member(path: Path, payload: bytes) -> None:
+def _write_member(path: Path, payload: bytes | Path) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as stream:
-        stream.write(payload)
+        if isinstance(payload, Path):
+            with open(payload, "rb") as source:
+                shutil.copyfileobj(source, stream, 1 << 20)
+        else:
+            stream.write(payload)
         stream.flush()
         os.fsync(stream.fileno())
 
@@ -220,6 +225,7 @@ def inspect_index(
     max_vector_bytes: int | None = None,
     max_chunks: int | None = None,
     max_history_bytes: int | None = None,
+    max_tables_bytes: int | None = None,
 ) -> IndexSummary:
     """Report what a saved index contains, without loading it into an index.
 
@@ -236,6 +242,7 @@ def inspect_index(
         max_vector_bytes: Replaces the limit on the vectors file.
         max_chunks: Replaces the limit on the number of chunks.
         max_history_bytes: Replaces the limit on the chat history in a ``.rag`` file.
+        max_tables_bytes: Replaces the limit on the table data (counted on its own).
 
     Returns:
         An ``IndexSummary``; ``print()`` it for readable text.
@@ -245,7 +252,12 @@ def inspect_index(
         HistoryError: The chat history in the folder is damaged or not understood.
     """
     limits = formats.make_limits(
-        max_total_bytes, max_text_bytes, max_vector_bytes, max_chunks, max_history_bytes
+        max_total_bytes,
+        max_text_bytes,
+        max_vector_bytes,
+        max_chunks,
+        max_history_bytes,
+        max_tables_bytes,
     )
     if Path(path).is_file():
         return inspect_rag(path, limits)
