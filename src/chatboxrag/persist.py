@@ -1,11 +1,11 @@
 """Save folders: atomic writing, safe reading, and ``inspect_index``.
 
 A folder holds ``index.json``, ``pages.jsonl``, ``chunks.jsonl``, ``vectors.f32``,
-``parents.jsonl`` (``parent_child`` only), ``prompts.json``, and ``tables.json`` with
-``tables.duckdb`` when there are tables; the format code is in ``formats.py``. ``history.sqlite``
-can be next to them (``history.py``). The files contain document text in plain form: protect the
-folder like the documents. Reading applies the same hostile-file checks as importing a ``.rag``
-file.
+``parents.jsonl`` (``parent_child`` only), ``documents.json``, ``prompts.json``, and
+``tables.json`` with ``tables.duckdb`` when there are tables; the format code is in
+``formats.py``. ``history.sqlite`` can be next to them (``history.py``). The files contain
+document text in plain form: protect the folder like the documents. Reading applies the same
+hostile-file checks as importing a ``.rag`` file.
 """
 
 import json

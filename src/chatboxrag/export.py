@@ -37,7 +37,7 @@ from chatboxrag.formats import (
 )
 from chatboxrag.types import IndexSummary
 
-MAX_ENTRIES = 120  # a valid file has at most 9 members and 100 tables
+MAX_ENTRIES = 120  # a valid file has at most 10 members and 100 tables
 # What a file system without hard links answers to os.link().
 _NO_HARD_LINKS = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS}
 

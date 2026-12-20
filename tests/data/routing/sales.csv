@@ -1,0 +1,41 @@
+date,product,city,channel,units,price,disc_pct,revenue
+2024-01-01,Latte,Jakarta,takeaway,60,35000,0,2100000
+2024-01-02,Espresso,Medan,delivery,25,25000,0,625000
+2024-01-04,Cold Brew,Surabaya,dine-in,48,38000,15,1550400
+2024-01-08,Croissant,Bandung,dine-in,16,28000,15,380800
+2024-01-14,Granola Bar,Bandung,dine-in,29,18000,0,522000
+2024-01-19,Latte,Jakarta,dine-in,28,35000,5,931000
+2024-01-27,Espresso,Medan,dine-in,14,25000,0,350000
+2024-01-29,Cold Brew,Surabaya,delivery,26,38000,0,988000
+2024-02-02,Croissant,Surabaya,delivery,42,28000,0,1176000
+2024-02-03,Granola Bar,Bandung,takeaway,48,18000,15,734400
+2024-02-05,Latte,Jakarta,takeaway,9,35000,0,315000
+2024-02-10,Espresso,Medan,takeaway,57,25000,0,1425000
+2024-02-10,Cold Brew,Medan,dine-in,49,38000,0,1862000
+2024-02-12,Croissant,Surabaya,delivery,35,28000,5,931000
+2024-02-16,Granola Bar,Bandung,takeaway,16,18000,0,288000
+2024-02-23,Latte,Jakarta,takeaway,6,35000,15,178500
+2024-02-25,Espresso,Jakarta,dine-in,59,25000,5,1401250
+2024-02-25,Cold Brew,Medan,takeaway,40,38000,5,1444000
+2024-03-04,Croissant,Surabaya,dine-in,29,28000,10,730800
+2024-03-04,Granola Bar,Bandung,delivery,33,18000,0,594000
+2024-03-04,Latte,Bandung,dine-in,16,35000,10,504000
+2024-03-06,Espresso,Jakarta,takeaway,12,25000,0,300000
+2024-03-12,Cold Brew,Medan,takeaway,27,38000,10,923400
+2024-04-01,Croissant,Surabaya,takeaway,38,28000,0,1064000
+2024-04-05,Granola Bar,Surabaya,delivery,11,18000,10,178200
+2024-04-07,Latte,Bandung,takeaway,54,35000,0,1890000
+2024-04-09,Espresso,Jakarta,dine-in,7,25000,5,166250
+2024-04-14,Cold Brew,Medan,delivery,18,38000,0,684000
+2024-04-23,Croissant,Medan,dine-in,44,28000,0,1232000
+2024-04-29,Granola Bar,Surabaya,delivery,26,18000,0,468000
+2024-04-30,Latte,Bandung,takeaway,39,35000,0,1365000
+2024-05-15,Espresso,Jakarta,takeaway,48,25000,0,1200000
+2024-05-19,Cold Brew,Jakarta,delivery,16,38000,0,608000
+2024-05-26,Croissant,Medan,delivery,14,28000,15,333200
+2024-06-07,Granola Bar,Surabaya,dine-in,24,18000,5,410400
+2024-06-07,Latte,Bandung,dine-in,51,35000,0,1785000
+2024-06-08,Espresso,Bandung,takeaway,43,25000,10,967500
+2024-06-15,Cold Brew,Jakarta,delivery,7,38000,0,266000
+2024-06-15,Croissant,Medan,takeaway,43,28000,0,1204000
+2024-06-25,Granola Bar,Surabaya,takeaway,34,18000,15,520200

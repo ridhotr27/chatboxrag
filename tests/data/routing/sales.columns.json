@@ -1,0 +1,7 @@
+{
+  "channel": "how it was sold: dine-in, takeaway or delivery",
+  "units": "number of items sold",
+  "price": "price of one item in rupiah",
+  "disc_pct": "discount given, in percent",
+  "revenue": "units x price after discount, in rupiah"
+}

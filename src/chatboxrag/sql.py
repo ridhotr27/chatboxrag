@@ -461,9 +461,9 @@ def answer_table(
             prompt = sql_prompt(question, infos, samples, before)
         if (needed := estimate_tokens(prompt)) > room:
             raise ConfigError(
-                f"the names of the tables and columns need about {needed} tokens, more than the "
-                f"{room} left in num_ctx ({num_ctx}) after max_tokens; raise num_ctx or remove "
-                "tables."
+                f"the names and descriptions of the tables need about {needed} tokens, more "
+                f"than the {room} left in num_ctx ({num_ctx}) after max_tokens; raise "
+                "num_ctx or remove tables."
             )
         sql = extract_sql(str(llm.invoke(prompt).text))
         try:
@@ -502,6 +502,11 @@ def sql_prompt(
     for table in tables:
         columns = ", ".join(f"{quote(name)} {kind}" for name, kind in table.columns)
         lines = [f"Table {table.name} ({table.n_rows} rows)", f"Columns: {columns}"]
+        if table.description:
+            lines.insert(1, f"Description: {table.description}")
+        if table.meanings:
+            lines.append("Column meanings:")
+            lines += [f"- {quote(name)}: {text}" for name, text in table.meanings.items()]
         if rows := samples.get(table.name):
             lines += ["Sample rows:", *(_line(row) for row in rows)]
         blocks.append("\n".join(lines))

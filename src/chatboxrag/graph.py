@@ -1,6 +1,7 @@
 """LangGraph query flow: rewrite (follow-ups only), retrieve, route, generate, no_answer.
 
 A table question takes query_table and table_answer instead of retrieve and what follows it.
+When the source is still open, route_source chooses it, after the rewrite.
 
 The models are passed in through the LangChain interfaces, so this module knows
 nothing about Ollama. Run the graph only through ``answer_question`` or
@@ -29,7 +30,7 @@ from chatboxrag.prompts import (
 )
 from chatboxrag.sql import TableReply
 from chatboxrag.store import SearchHit, VectorStore
-from chatboxrag.types import Answer, AnswerStream, Source
+from chatboxrag.types import Answer, AnswerStream, Route, Source
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,10 @@ MAX_CANDIDATES = 100
 
 # Writes and runs the SQL for a question.
 AskTables = Callable[[str], TableReply]
+# Chooses documents or tables for a text; ``Route.guessed`` means it could not decide.
+ChooseRoute = Callable[[str], Route]
+# Asks the model about a text the rules are unsure about.
+JudgeRoute = Callable[[str], Route]
 
 
 class _State(TypedDict):
@@ -48,7 +53,12 @@ class _State(TypedDict):
     template: str | None
     history: list[tuple[str, str]]
     search_question: str | None
+    # What became of a follow-up question; only "changed" stands on its own.
+    rewrite: Literal["changed", "unchanged", "failed"] | None
     sources: list[Source]
+    route: Route | None
+    choose_route: ChooseRoute | None
+    judge_route: JudgeRoute | None
     ask_tables: AskTables | None
     table_reply: TableReply | None
     answer: Answer
@@ -160,20 +170,27 @@ def build_graph(
     graph state.
     """
 
-    def start(state: _State) -> Literal["rewrite", "retrieve", "query_table"]:
-        return "rewrite" if state["history"] else find(state)
+    def start(
+        state: _State,
+    ) -> Literal["rewrite", "route_source", "retrieve", "query_table"]:
+        return "rewrite" if state["history"] else after_rewrite(state)
+
+    def after_rewrite(state: _State) -> Literal["route_source", "retrieve", "query_table"]:
+        return "route_source" if state["choose_route"] else find(state)
 
     def find(state: _State) -> Literal["retrieve", "query_table"]:
-        return "query_table" if state["ask_tables"] else "retrieve"
+        return "query_table" if _from_tables(state["route"]) else "retrieve"
 
     def rewrite(state: _State) -> dict[str, str]:
         question, history = state["question"], state["history"]
-        text = None
+        text, result = None, "failed"
         if rewrite_followups:
             try:
                 reply = llm.invoke(rewrite_prompt(question, history))
                 text = check_rewrite(str(reply.text), question)
-                if text and not state["ask_tables"] and same_question(text, question):
+                if text:
+                    result = "unchanged" if same_question(text, question) else "changed"
+                if result == "unchanged" and not _from_tables(state["route"]):
                     # The earlier question has the words that search needs. SQL is better off
                     # with the question alone: the earlier one would add a second task.
                     text = None
@@ -183,7 +200,25 @@ def build_graph(
                 logger.info("rewriting the question failed (%s)", type(error).__name__)
             if text is None:
                 logger.info("no usable rewrite: using the previous question plus this one")
-        return {"search_question": text or fallback_search(question, history)}
+        return {"search_question": text or fallback_search(question, history), "rewrite": result}
+
+    def route_source(state: _State) -> dict[str, Any]:
+        choose, judge = state["choose_route"], state["judge_route"]
+        assert choose is not None
+        question, searched = state["question"], state["search_question"]
+        if searched is None or state["rewrite"] == "changed":
+            text = searched or question
+        else:
+            # The search text also holds the previous question, which can be about something
+            # else. It only counts when the question itself says nothing: "and for Bandung?".
+            route = choose(question)
+            if _from_tables(route) and state["rewrite"] == "unchanged":
+                return {"route": route, "search_question": None}
+            if not route.guessed:
+                return {"route": route}
+            text = searched
+        route = choose(text)
+        return {"route": judge(text) if route.guessed and judge else route}
 
     def retrieve(state: _State) -> dict[str, list[Source]]:
         question = state["search_question"] or state["question"]
@@ -204,10 +239,21 @@ def build_graph(
         text = str(reply.text).strip()
         if not text:
             warn_empty_answer()
-        return {"answer": Answer(text, sources, search_question=state["search_question"])}
+        return {
+            "answer": Answer(
+                text, sources, search_question=state["search_question"], route=state["route"]
+            )
+        }
 
     def no_answer(state: _State) -> dict[str, Answer]:
-        return {"answer": Answer(NO_ANSWER_TEXT, [], search_question=state["search_question"])}
+        return {
+            "answer": Answer(
+                NO_ANSWER_TEXT,
+                [],
+                search_question=state["search_question"],
+                route=state["route"],
+            )
+        }
 
     def query_table(state: _State) -> dict[str, TableReply]:
         ask_tables = state["ask_tables"]
@@ -223,18 +269,26 @@ def build_graph(
             if not text:
                 warn_empty_answer()
         return {
-            "answer": Answer(text, [], search_question=state["search_question"], table=reply.result)
+            "answer": Answer(
+                text,
+                [],
+                search_question=state["search_question"],
+                route=state["route"],
+                table=reply.result,
+            )
         }
 
     builder = StateGraph(_State)
     builder.add_node("rewrite", rewrite)
+    builder.add_node("route_source", route_source)
     builder.add_node("retrieve", retrieve)
     builder.add_node("generate", generate)
     builder.add_node("no_answer", no_answer)
     builder.add_node("query_table", query_table)
     builder.add_node("table_answer", table_answer)
     builder.add_conditional_edges(START, start)
-    builder.add_conditional_edges("rewrite", find)
+    builder.add_conditional_edges("rewrite", after_rewrite)
+    builder.add_conditional_edges("route_source", find)
     builder.add_edge("query_table", "table_answer")
     builder.add_edge("table_answer", END)
     builder.add_conditional_edges("retrieve", route)
@@ -251,6 +305,9 @@ def answer_question(
     rules: Sequence[str] = (),
     template: str | None = None,
     history: Sequence[tuple[str, str]] = (),
+    route: Route | None = None,
+    choose_route: ChooseRoute | None = None,
+    judge_route: JudgeRoute | None = None,
     ask_tables: AskTables | None = None,
 ) -> Answer:
     """Run the graph for one question, with LangSmith tracing disabled.
@@ -262,11 +319,26 @@ def answer_question(
         rules: Validated prompt rules, in order.
         template: A checked custom template; ``None`` uses the built-in prompt.
         history: Earlier questions and answers, oldest first (``prompts.history_pairs``).
-        ask_tables: Answer from the tables with this; ``files`` and ``template`` are not used.
+        route: Where the answer comes from, if that is known; ``None`` means the documents.
+        choose_route: Decides it from the question instead, after a follow-up was rewritten.
+        judge_route: Decides when ``choose_route`` cannot; called at most once.
+        ask_tables: Answers a table question; ``files`` and ``template`` are then not used.
     """
     # Applies to this call only; the user's environment and own tracing are untouched.
     with tracing_context(enabled=False):
-        result = graph.invoke(_initial_state(question, files, rules, template, history, ask_tables))
+        result = graph.invoke(
+            _initial_state(
+                question,
+                files,
+                rules,
+                template,
+                history,
+                route,
+                choose_route,
+                judge_route,
+                ask_tables,
+            )
+        )
     answer: Answer = result["answer"]
     return answer
 
@@ -279,36 +351,55 @@ def stream_answer(
     rules: Sequence[str] = (),
     template: str | None = None,
     history: Sequence[tuple[str, str]] = (),
+    route: Route | None = None,
+    choose_route: ChooseRoute | None = None,
+    judge_route: JudgeRoute | None = None,
     ask_tables: AskTables | None = None,
 ) -> AnswerStream:
     """Like ``answer_question``, but return the answer text piece by piece.
 
-    The rewrite, retrieval and SQL happen during this call, so their errors are raised here and
-    the sources or the table result are known immediately. The model runs while the stream is
-    iterated.
+    The rewrite, routing, retrieval and SQL happen during this call, so their errors are raised
+    here and the sources or the table result are known immediately. The model runs while the
+    stream is iterated.
     """
     events = cast(
         "Generator[tuple[str, Any]]",
         graph.stream(
-            _initial_state(question, files, rules, template, history, ask_tables),
+            _initial_state(
+                question,
+                files,
+                rules,
+                template,
+                history,
+                route,
+                choose_route,
+                judge_route,
+                ask_tables,
+            ),
             stream_mode=["messages", "updates"],
         ),
     )
     with tracing_context(enabled=False):
         # Events of the rewrite and of writing the SQL come first (their text is not for the user).
         search_question = None
-        found = "query_table" if ask_tables else "retrieve"
-        mode, update = next(events)
-        while mode != "updates" or found not in update:
-            if mode == "updates" and "rewrite" in update:
-                search_question = update["rewrite"]["search_question"]
+        while True:
             mode, update = next(events)
-    if ask_tables:
-        reply: TableReply = update[found]["table_reply"]
-        return AnswerStream(
-            [], _text_pieces(events, reply.text), search_question, table=reply.result
-        )
-    return AnswerStream(update[found]["sources"], _text_pieces(events), search_question)
+            if mode != "updates":
+                continue
+            if "query_table" in update or "retrieve" in update:
+                break
+            for changes in update.values():  # of rewrite and route_source
+                search_question = changes.get("search_question", search_question)
+                route = changes.get("route", route)
+    if "query_table" in update:
+        reply: TableReply = update["query_table"]["table_reply"]
+        pieces = _text_pieces(events, reply.text)
+        return AnswerStream([], pieces, search_question, route, reply.result)
+    return AnswerStream(update["retrieve"]["sources"], _text_pieces(events), search_question, route)
+
+
+def _from_tables(route: Route | None) -> bool:
+    return route is not None and route.source == "table"
 
 
 def _initial_state(
@@ -317,6 +408,9 @@ def _initial_state(
     rules: Sequence[str],
     template: str | None,
     history: Sequence[tuple[str, str]],
+    route: Route | None,
+    choose_route: ChooseRoute | None,
+    judge_route: JudgeRoute | None,
     ask_tables: AskTables | None,
 ) -> _State:
     return {
@@ -326,7 +420,11 @@ def _initial_state(
         "template": template,
         "history": list(history),
         "search_question": None,
+        "rewrite": None,
         "sources": [],
+        "route": route,
+        "choose_route": choose_route,
+        "judge_route": judge_route,
         "ask_tables": ask_tables,
         "table_reply": None,
         "answer": Answer(text="", sources=[]),

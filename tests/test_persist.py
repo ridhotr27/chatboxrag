@@ -258,6 +258,7 @@ def test_layout_and_no_secrets(
     chat.save(tmp_path / "s")
     assert sorted(p.name for p in (tmp_path / "s").iterdir()) == [
         "chunks.jsonl",
+        "documents.json",
         "index.json",
         "pages.jsonl",
         "prompts.json",

@@ -628,7 +628,8 @@ def test_source_argument(make: Make) -> None:
 
 def test_documents_are_not_affected() -> None:
     with ChatboxRAG(TableModel(), FakeEmbeddings()) as chat:
-        assert chat.ask("q").route is None and chat.ask("q").table is None
+        route = chat.ask("q").route
+        assert route and route.decided_by == "no_tables" and chat.ask("q").table is None
         route = chat.ask("q", source="documents").route
         assert route and (route.source, route.decided_by) == ("documents", "forced")
         stream = chat.stream("q", source="documents")

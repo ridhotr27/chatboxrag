@@ -83,7 +83,9 @@ class RAGConfig:
         prompt_template: Optional custom template with exactly the ``{context}`` and
             ``{question}`` fields; ``None`` uses the built-in prompt.
         keep_alive: Seconds a model stays loaded after a request; -1 keeps it loaded.
-        llm_size_class: Overrides the detected size class of the language model.
+        llm_size_class: Overrides the detected size class of the language model. With
+            ``"small"``, ``"medium"`` or ``"large"`` the model may also choose between documents
+            and tables when the rules cannot, whatever its detected size.
         llm: Chat model name, ``ollama:<model>``; the same as ``ChatboxRAG(llm=...)``.
             A ready model object goes to ``ChatboxRAG(llm=...)``, not here.
         embeddings: Embedding model name, ``ollama:<model>``; the same as

@@ -1,0 +1,825 @@
+{
+ "seed": 17,
+ "questions": [
+  {
+   "half": "tuning",
+   "question": "Do I need a doctor's note if I'm only off sick for one day?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "sick leave rule in the handbook"
+  },
+  {
+   "half": "tuning",
+   "question": "How many people does Kopi Lestari employ?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "staff numbers in the annual report"
+  },
+  {
+   "half": "tuning",
+   "question": "What is the notice period if I want to resign?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "notice periods in the handbook"
+  },
+  {
+   "half": "tuning",
+   "question": "What receipts do I have to keep for a taxi ride?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "expense claim rules"
+  },
+  {
+   "half": "tuning",
+   "question": "Can unused leave be carried over to next year?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "annual leave rules"
+  },
+  {
+   "half": "tuning",
+   "question": "What does the company say about climate change and coffee harvests?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "risks and sourcing in the annual report"
+  },
+  {
+   "half": "tuning",
+   "question": "What hand washing rules apply behind the bar?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "hygiene rules"
+  },
+  {
+   "half": "tuning",
+   "question": "can I wear sneakers to work",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "dress code"
+  },
+  {
+   "half": "tuning",
+   "question": "Do I get paid during training?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "training policy"
+  },
+  {
+   "half": "tuning",
+   "question": "Are tattoos and piercings ok?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "dress code"
+  },
+  {
+   "half": "tuning",
+   "question": "Who do I tell if I'm too sick to come in?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "sick leave reporting"
+  },
+  {
+   "half": "tuning",
+   "question": "What should I do when a customer complains about their order?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "complaints procedure"
+  },
+  {
+   "half": "tuning",
+   "question": "I have to travel to another branch for a meeting, can I book a hotel and claim it back?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "travel and expense rules"
+  },
+  {
+   "half": "tuning",
+   "question": "apa saja target keberlanjutan perusahaan?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "id",
+   "why": "sustainability targets in the annual report"
+  },
+  {
+   "half": "tuning",
+   "question": "Bagaimana cara mengajukan cuti tahunan?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "id",
+   "why": "annual leave procedure"
+  },
+  {
+   "half": "tuning",
+   "question": "and for Bandung?",
+   "expected": "table",
+   "category": "followup",
+   "language": "en",
+   "why": "repeats a revenue total for another city",
+   "previous": "What was the total delivery revenue in Medan from January to June?",
+   "rewritten": "What was the total delivery revenue in Bandung from January to June?"
+  },
+  {
+   "half": "tuning",
+   "question": "Which of those has the lowest rent?",
+   "expected": "table",
+   "category": "followup",
+   "language": "en",
+   "why": "ranks the listed shops by rent",
+   "previous": "Which shops have more than 40 seats?",
+   "rewritten": "Which of the shops with more than 40 seats has the lowest rent?"
+  },
+  {
+   "half": "tuning",
+   "question": "why is that a risk?",
+   "expected": "documents",
+   "category": "followup",
+   "language": "en",
+   "why": "reason behind a risk in the annual report",
+   "previous": "Does the annual report mention rising coffee bean prices?",
+   "rewritten": "Why are rising coffee bean prices a risk for the company?"
+  },
+  {
+   "half": "tuning",
+   "question": "And who manages it?",
+   "expected": "table",
+   "category": "followup",
+   "language": "en",
+   "why": "manager of the shop just found",
+   "previous": "Which shop in Jakarta has the most seats?",
+   "rewritten": "Who manages the shop in Jakarta with the most seats?"
+  },
+  {
+   "half": "tuning",
+   "question": "kalau di Medan?",
+   "expected": "table",
+   "category": "followup",
+   "language": "id",
+   "why": "same average price question for another city",
+   "previous": "Berapa harga rata-rata latte di Jakarta?",
+   "rewritten": "Berapa harga rata-rata latte di Medan?"
+  },
+  {
+   "half": "tuning",
+   "question": "How many lattes did we sell in Jakarta in March?",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "sum of units by product, city and month"
+  },
+  {
+   "half": "tuning",
+   "question": "Compare takeaway and delivery sales for croissants",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "sales by channel for one product"
+  },
+  {
+   "half": "tuning",
+   "question": "Average number of seats per shop?",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "average over the shops list"
+  },
+  {
+   "half": "tuning",
+   "question": "How many shops are currently closed?",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "count of shops by status"
+  },
+  {
+   "half": "tuning",
+   "question": "which product sold the most units overall",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "units ranked by product"
+  },
+  {
+   "half": "tuning",
+   "question": "List all the shops in Surabaya",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "shops filtered by city"
+  },
+  {
+   "half": "tuning",
+   "question": "What was the worst selling item in June?",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "lowest units in a month"
+  },
+  {
+   "half": "tuning",
+   "question": "How much revenue did lattes make compared to cold brew?",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "revenue by product"
+  },
+  {
+   "half": "tuning",
+   "question": "Which shops opened before 2020?",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "shops filtered by opening date"
+  },
+  {
+   "half": "tuning",
+   "question": "What's the biggest discount we gave on espresso?",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "maximum discount percent for a product"
+  },
+  {
+   "half": "tuning",
+   "question": "Did we sell any granola bars in Medan in February?",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "sales lookup by product, city and month"
+  },
+  {
+   "half": "tuning",
+   "question": "Who runs the Tunjungan store?",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "manager of one shop"
+  },
+  {
+   "half": "tuning",
+   "question": "Show me the top 3 days by revenue",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "days ranked by revenue"
+  },
+  {
+   "half": "tuning",
+   "question": "toko mana yang sewanya paling mahal?",
+   "expected": "table",
+   "category": "table",
+   "language": "id",
+   "why": "highest monthly rent in the shops list"
+  },
+  {
+   "half": "tuning",
+   "question": "ada berapa toko yang masih buka di Medan",
+   "expected": "table",
+   "category": "table",
+   "language": "id",
+   "why": "count of open shops in a city"
+  },
+  {
+   "half": "tuning",
+   "question": "What's the latest date I can hand in an expense claim after a work trip?",
+   "expected": "documents",
+   "category": "tricky",
+   "language": "en",
+   "why": "'date' is a column name, but this is an expense claim rule"
+  },
+  {
+   "half": "tuning",
+   "question": "why did the company pick Bandung for the new roastery",
+   "expected": "documents",
+   "category": "tricky",
+   "language": "en",
+   "why": "Bandung is in both tables, but the reason is in the annual report"
+  },
+  {
+   "half": "tuning",
+   "question": "Who's the manager at the Dago shop? I need to send them a complaint",
+   "expected": "table",
+   "category": "tricky",
+   "language": "en",
+   "why": "manager name is in the shops list, though complaints are a handbook topic"
+  },
+  {
+   "half": "tuning",
+   "question": "Which of our Bandung shops are being renovated right now?",
+   "expected": "table",
+   "category": "tricky",
+   "language": "en",
+   "why": "shop status by city; Bandung also appears in the annual report"
+  },
+  {
+   "half": "tuning",
+   "question": "Did Bandung sell more cold brew after March?",
+   "expected": "table",
+   "category": "tricky",
+   "language": "en",
+   "why": "Bandung is also in the report, but this needs sales by month"
+  },
+  {
+   "half": "tuning",
+   "question": "Is the Kemang shop open at the moment or still being worked on?",
+   "expected": "table",
+   "category": "tricky",
+   "language": "en",
+   "why": "sounds like working hours, but it is the shop status"
+  },
+  {
+   "half": "tuning",
+   "question": "Which shop is our newest one?",
+   "expected": "table",
+   "category": "tricky",
+   "language": "en",
+   "why": "sounds like expansion news, but it is the latest opening date"
+  },
+  {
+   "half": "tuning",
+   "question": "I'm being moved to the Medan branch, who will be my boss there?",
+   "expected": "table",
+   "category": "tricky",
+   "language": "en",
+   "why": "sounds like an HR matter, but managers are in the shops list"
+  },
+  {
+   "half": "tuning",
+   "question": "By how many percent do we want to reduce emissions by 2030?",
+   "expected": "documents",
+   "category": "tricky",
+   "language": "en",
+   "why": "a number, but it is a sustainability target"
+  },
+  {
+   "half": "tuning",
+   "question": "berapa persen diskon yang didapat karyawan kalau beli kopi di toko sendiri?",
+   "expected": "documents",
+   "category": "tricky",
+   "language": "id",
+   "why": "asks for a discount percentage, but it is the staff discount policy"
+  },
+  {
+   "half": "tuning",
+   "question": "How is Surabaya doing this year?",
+   "expected": "unsure",
+   "category": "unsure",
+   "language": "en",
+   "why": "could mean sales figures or the report's commentary"
+  },
+  {
+   "half": "tuning",
+   "question": "Which products matter most to the business?",
+   "expected": "unsure",
+   "category": "unsure",
+   "language": "en",
+   "why": "top sellers or strategic focus"
+  },
+  {
+   "half": "tuning",
+   "question": "Is delivery growing?",
+   "expected": "unsure",
+   "category": "unsure",
+   "language": "en",
+   "why": "sales trend by channel or market commentary"
+  },
+  {
+   "half": "tuning",
+   "question": "What discounts do we have?",
+   "expected": "unsure",
+   "category": "unsure",
+   "language": "en",
+   "why": "staff discount policy or discounts on sales"
+  },
+  {
+   "half": "tuning",
+   "question": "Are we spending too much on our locations?",
+   "expected": "unsure",
+   "category": "unsure",
+   "language": "en",
+   "why": "rent figures or cost risks in the report"
+  },
+  {
+   "half": "held_out",
+   "question": "Explain how the new roastery fits into the long-term plan",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "roastery and strategy in the annual report"
+  },
+  {
+   "half": "held_out",
+   "question": "can they let me go during probation without a reason",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "probation and notice rules"
+  },
+  {
+   "half": "held_out",
+   "question": "Summarise the director's letter for me",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "director's letter in the annual report"
+  },
+  {
+   "half": "held_out",
+   "question": "what are the company's plans for 2025",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "outlook in the annual report"
+  },
+  {
+   "half": "held_out",
+   "question": "How many days of annual leave do I get?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "annual leave rule in the handbook"
+  },
+  {
+   "half": "held_out",
+   "question": "How long is probation for new baristas?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "probation rules"
+  },
+  {
+   "half": "held_out",
+   "question": "How do we choose the farmers we buy beans from?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "sourcing section"
+  },
+  {
+   "half": "held_out",
+   "question": "what is our strategy for standing out in a crowded coffee market?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "strategy and market sections"
+  },
+  {
+   "half": "held_out",
+   "question": "Who are our main competitors?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "competition section of the annual report"
+  },
+  {
+   "half": "held_out",
+   "question": "Is there a barista course I can sign up for?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "training section"
+  },
+  {
+   "half": "held_out",
+   "question": "which risks does the company worry about most",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "risk section of the annual report"
+  },
+  {
+   "half": "held_out",
+   "question": "Can I swap shifts with a colleague?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "working hours and shifts"
+  },
+  {
+   "half": "held_out",
+   "question": "What are we doing to cut down on plastic waste?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "sustainability targets"
+  },
+  {
+   "half": "held_out",
+   "question": "How many breaks do I get in an eight hour shift?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "en",
+   "why": "shift rules, despite asking for a count"
+  },
+  {
+   "half": "held_out",
+   "question": "Kalau telat masuk shift, apa sanksinya?",
+   "expected": "documents",
+   "category": "documents",
+   "language": "id",
+   "why": "working hours and shift rules"
+  },
+  {
+   "half": "held_out",
+   "question": "same thing but only takeaway",
+   "expected": "table",
+   "category": "followup",
+   "language": "en",
+   "why": "adds a channel filter to a revenue total",
+   "previous": "What was the total revenue in Surabaya in May?",
+   "rewritten": "What was the total takeaway revenue in Surabaya in May?"
+  },
+  {
+   "half": "held_out",
+   "question": "ok and when will it be finished",
+   "expected": "documents",
+   "category": "followup",
+   "language": "en",
+   "why": "timeline of the roastery in the annual report",
+   "previous": "How much are we investing in the new roastery?",
+   "rewritten": "When will the new roastery be finished?"
+  },
+  {
+   "half": "held_out",
+   "question": "what about espresso?",
+   "expected": "table",
+   "category": "followup",
+   "language": "en",
+   "why": "same units question for another product",
+   "previous": "How many croissants did we sell in January?",
+   "rewritten": "How many espressos did we sell in January?"
+  },
+  {
+   "half": "held_out",
+   "question": "and during probation?",
+   "expected": "documents",
+   "category": "followup",
+   "language": "en",
+   "why": "leave rule for a different group of staff",
+   "previous": "How many sick days can I take per year?",
+   "rewritten": "How many sick days can I take per year during probation?"
+  },
+  {
+   "half": "held_out",
+   "question": "Does that also apply to part-timers?",
+   "expected": "documents",
+   "category": "followup",
+   "language": "en",
+   "why": "scope of a handbook rule",
+   "previous": "Do employees get free drinks during their shift?",
+   "rewritten": "Do part-time employees also get free drinks during their shift?"
+  },
+  {
+   "half": "held_out",
+   "question": "what's the average discount on dine-in orders",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "average discount by channel"
+  },
+  {
+   "half": "held_out",
+   "question": "total rent we pay every month for all shops",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "sum of monthly rent"
+  },
+  {
+   "half": "held_out",
+   "question": "When did the Kemang shop open?",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "opening date of one shop"
+  },
+  {
+   "half": "held_out",
+   "question": "Which shops pay more than 30 million rupiah a month in rent?",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "shops filtered by rent"
+  },
+  {
+   "half": "held_out",
+   "question": "What was our total revenue in April 2024?",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "sum of revenue for a month"
+  },
+  {
+   "half": "held_out",
+   "question": "Which city brought in the least money in May?",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "revenue by city for a month"
+  },
+  {
+   "half": "held_out",
+   "question": "how many sales did we make without any discount",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "count of sales rows with zero discount"
+  },
+  {
+   "half": "held_out",
+   "question": "what is the biggest shop we have by seating",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "highest seat count"
+  },
+  {
+   "half": "held_out",
+   "question": "how much does a cold brew cost",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "item price in the sales data"
+  },
+  {
+   "half": "held_out",
+   "question": "Is the rent at Braga higher than at Dago?",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "compares rent of two shops"
+  },
+  {
+   "half": "held_out",
+   "question": "I need the number of espressos sold on weekends, if we have that",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "units by product and day of sale"
+  },
+  {
+   "half": "held_out",
+   "question": "Give me monthly revenue from January through June",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "revenue grouped by month"
+  },
+  {
+   "half": "held_out",
+   "question": "How many items went out through delivery in Bandung?",
+   "expected": "table",
+   "category": "table",
+   "language": "en",
+   "why": "units by channel and city"
+  },
+  {
+   "half": "held_out",
+   "question": "Produk apa yang paling laris di Surabaya?",
+   "expected": "table",
+   "category": "table",
+   "language": "id",
+   "why": "units by product in a city"
+  },
+  {
+   "half": "held_out",
+   "question": "berapa total pendapatan dari pesanan delivery di Jakarta?",
+   "expected": "table",
+   "category": "table",
+   "language": "id",
+   "why": "revenue by channel and city"
+  },
+  {
+   "half": "held_out",
+   "question": "Which city are we expanding to in 2025?",
+   "expected": "documents",
+   "category": "tricky",
+   "language": "en",
+   "why": "'city' is a column name, but plans are in the annual report"
+  },
+  {
+   "half": "held_out",
+   "question": "How much can the Bandung roastery produce per year?",
+   "expected": "documents",
+   "category": "tricky",
+   "language": "en",
+   "why": "a quantity and a city from the tables, but roastery facts are in the report"
+  },
+  {
+   "half": "held_out",
+   "question": "What happens to my employment status once probation is over?",
+   "expected": "documents",
+   "category": "tricky",
+   "language": "en",
+   "why": "'status' is a column name, but this is a probation rule"
+  },
+  {
+   "half": "held_out",
+   "question": "What's the maximum amount I can claim for meals per day on a trip to Surabaya?",
+   "expected": "documents",
+   "category": "tricky",
+   "language": "en",
+   "why": "a maximum and a table city, but an expense limit"
+  },
+  {
+   "half": "held_out",
+   "question": "Are we planning any new product launches next year?",
+   "expected": "documents",
+   "category": "tricky",
+   "language": "en",
+   "why": "'product' is a column name, but plans are in the annual report"
+  },
+  {
+   "half": "held_out",
+   "question": "Are bigger discounts actually helping us sell more croissants?",
+   "expected": "table",
+   "category": "tricky",
+   "language": "en",
+   "why": "sounds like strategy or staff discounts, but compares sales data"
+  },
+  {
+   "half": "held_out",
+   "question": "Does my manager have to approve overtime?",
+   "expected": "documents",
+   "category": "tricky",
+   "language": "en",
+   "why": "'manager' is a column name, but this is a working hours rule"
+  },
+  {
+   "half": "held_out",
+   "question": "what price do we pay farmers for their beans",
+   "expected": "documents",
+   "category": "tricky",
+   "language": "en",
+   "why": "'price' is a column name, but this is sourcing"
+  },
+  {
+   "half": "held_out",
+   "question": "What percentage growth did the director mention for last year?",
+   "expected": "documents",
+   "category": "tricky",
+   "language": "en",
+   "why": "a percentage, but quoted in the director's letter"
+  },
+  {
+   "half": "held_out",
+   "question": "berapa jumlah karyawan di Jakarta menurut laporan tahunan?",
+   "expected": "documents",
+   "category": "tricky",
+   "language": "id",
+   "why": "a count and a table city, but staff numbers are in the annual report"
+  },
+  {
+   "half": "held_out",
+   "question": "How did we do in the first half of 2024?",
+   "expected": "unsure",
+   "category": "unsure",
+   "language": "en",
+   "why": "sales totals or the report's account of the year"
+  },
+  {
+   "half": "held_out",
+   "question": "How much have we grown?",
+   "expected": "unsure",
+   "category": "unsure",
+   "language": "en",
+   "why": "growth quoted in the report or worked out from sales"
+  },
+  {
+   "half": "held_out",
+   "question": "What's going on in Bandung?",
+   "expected": "unsure",
+   "category": "unsure",
+   "language": "en",
+   "why": "roastery news, sales or shop status"
+  },
+  {
+   "half": "held_out",
+   "question": "tell me about our shops",
+   "expected": "unsure",
+   "category": "unsure",
+   "language": "en",
+   "why": "shop list or description in the report"
+  },
+  {
+   "half": "held_out",
+   "question": "opening hours and dates",
+   "expected": "unsure",
+   "category": "unsure",
+   "language": "en",
+   "why": "shop opening dates or working hours"
+  }
+ ]
+}

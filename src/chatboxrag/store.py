@@ -10,7 +10,7 @@ import uuid
 import warnings
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol, cast
 
 import chromadb
@@ -22,6 +22,7 @@ from chromadb.config import Settings
 from chatboxrag.chunking import Chunk, ParentRecord
 from chatboxrag.errors import ConfigError
 from chatboxrag.loaders import LoadedPDF
+from chatboxrag.types import DescriptionSource
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +115,8 @@ class DocumentInfo:
     n_chunks: int
     n_parents: int = 0
     n_pages: int = 0
+    description: str = ""
+    description_source: DescriptionSource = "auto"
 
 
 @dataclass(frozen=True)
@@ -202,6 +205,12 @@ class VectorStore(Protocol):
 
     def remove(self, file_hash: str) -> None:
         """Delete all chunks of one document."""
+        ...
+
+    def describe(
+        self, file_hash: str, description: str, source: DescriptionSource = "user"
+    ) -> None:
+        """Replace the description of an indexed document."""
         ...
 
     def count(self) -> int:
@@ -366,16 +375,18 @@ class ChromaStore:
         metadatas = self._collection.get(include=["metadatas"])["metadatas"] or []
         counts = Counter((str(m["file"]), str(m["file_hash"])) for m in metadatas)
         parents = Counter(p.file_hash for p in self._parents.values())
-        return [
-            DocumentInfo(
-                file=file,
-                file_hash=file_hash,
-                n_chunks=n,
-                n_parents=parents[file_hash],
-                n_pages=len(self._pages[file_hash].pages) if file_hash in self._pages else 0,
-            )
-            for (file, file_hash), n in sorted(counts.items())
-        ]
+        out = []
+        for (file, file_hash), n in sorted(counts.items()):
+            info = DocumentInfo(file, file_hash, n, parents[file_hash])
+            if doc := self._pages.get(file_hash):
+                info = replace(
+                    info,
+                    n_pages=len(doc.pages),
+                    description=doc.description,
+                    description_source=doc.description_source,
+                )
+            out.append(info)
+        return out
 
     def remove(self, file_hash: str) -> None:
         """Delete all chunks and parents of one document; unknown hashes are ignored."""
@@ -383,6 +394,14 @@ class ChromaStore:
         for parent_id in [pid for pid, p in self._parents.items() if p.file_hash == file_hash]:
             del self._parents[parent_id]
         self._pages.pop(file_hash, None)
+
+    def describe(
+        self, file_hash: str, description: str, source: DescriptionSource = "user"
+    ) -> None:
+        """Replace the description of an indexed document."""
+        self._pages[file_hash] = replace(
+            self._pages[file_hash], description=description, description_source=source
+        )
 
     def stored_documents(self) -> list[LoadedPDF]:
         """The cleaned pages of every indexed document, sorted by file name then hash."""
