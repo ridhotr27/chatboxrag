@@ -31,10 +31,12 @@ Ollama is the program that runs the models. Install it and keep it running.
 ### 3. The two models
 
 ```bash
-ollama pull qwen2:0.5b            # answers questions
-ollama pull nomic-embed-text      # searches your documents
+ollama pull qwen2.5:7b            # answers questions (4.7 GB)
+ollama pull nomic-embed-text      # searches your documents (274 MB)
 ollama list                       # both should be listed
 ```
+
+`qwen2.5:7b` needs about 5 to 6 GB of free memory (RAM, or video memory on a GPU; this is an estimate). On a computer with a 12 GB GPU, the middle answer took 1.4 s and the slowest 7.5 s in our test. Without a GPU it is much slower; we did not measure how much. On a small computer, or one without a GPU, use a smaller model such as `qwen2.5:3b`, with `ChatboxRAG(llm="ollama:qwen2.5:3b")` (see [Choose a model](#choose-a-model)).
 
 ### Using Docker instead
 
@@ -42,7 +44,7 @@ Install [Docker Desktop](https://www.docker.com/products/docker-desktop/), start
 
 ```bash
 docker run -d -v ollama:/root/.ollama -p 11434:11434 --name ollama ollama/ollama
-docker exec ollama ollama pull qwen2:0.5b
+docker exec ollama ollama pull qwen2.5:7b
 docker exec ollama ollama pull nomic-embed-text
 ```
 
@@ -78,7 +80,7 @@ print(status)
 ```text
 True
 Ollama at http://127.0.0.1:11434: reachable
-LLM qwen2:0.5b: installed, 494.03M, tiny
+LLM qwen2.5:7b: installed, 7.6B, medium
 Embeddings nomic-embed-text: installed, 137M
 ```
 
@@ -112,7 +114,7 @@ for source in answer.sources:          # where the answer came from, best first
 
 ```text
 Each member may borrow up to five books at a time.
-report.pdf 2 0.807
+report.pdf 2 0.808
 report.pdf 1 0.655
 report.pdf 4 0.651
 ```
@@ -125,7 +127,7 @@ for piece in rag.stream("How long are books lent to members?"):   # text arrives
 ```
 
 ```text
-Three weeks.
+Books are lent to members for three weeks.
 ```
 
 ### Search without the language model
@@ -186,9 +188,9 @@ Retrieval
   min_score          off
 
 Models
-  llm                ollama:qwen2:0.5b
+  llm                ollama:qwen2.5:7b
   embeddings         ollama:nomic-embed-text
-  llm_size_class     'tiny'  (estimated from the name unless set)
+  llm_size_class     'medium'  (estimated from the name unless set)
   temperature        0.0
   num_ctx            4096
   max_tokens         256
@@ -359,7 +361,7 @@ rag.reindex(**result.best)   # apply the winner yourself
 ### Limits of the evaluation
 
 - **The answer check is approximate.** Easy cases are decided by simple rules: a reply that says it does not know, a yes/no answer, or a short answer (up to 4 words) found word for word in the reply. A second model, the judge, decides the rest. On 406 answers that we scored by hand (59 research papers, `qwen2.5:7b` as judge), the whole check agreed with us on 81% of them (330). The simple rules decided 158 of them and agreed on 143 (90%), but the judge agreed on only 75% of the 248 it decided. The judge is mostly too strict: it marks good answers wrong for adding details or using other words. Read the judge's reason for each failed answer in the report before you trust the number.
-- **Choose the judge.** By default the chat model judges. A very small model such as the default `qwen2:0.5b` is refused; pass `judge_llm="ollama:qwen2.5:7b"` or another model of about 7B or more. A different model than the one that answers is fairer.
+- **Choose the judge.** By default the chat model judges. A very small model such as `qwen2:0.5b` is refused; the default `qwen2.5:7b` is accepted. You can pass `judge_llm="ollama:<model>"` to use another model of about 7B or more. A different model than the one that answers is fairer.
 - **"Search correct" looks for the answer's words.** If the document says the same thing in other words ("about 900k" for "903,019"), search counts as not correct even when it found the right text. A yes/no answer never appears in the text, so give such questions a `page`, or expect search correct to be low for them. With `page`, a chunk from that page must also be among the results.
 - **"I don't know" is found by phrases** such as "not mentioned" or "does not contain" in the first sentence of the reply. In the same test it counted 50 refusals on the 63 questions without an answer, where we counted 49 by hand. It can also be too strict: a correct answer that starts with "it is not explicitly stated, but ..." counts as "I don't know" (12 of the 406 answers).
 - **Few questions give rough numbers.** With 20 questions each one is 5% of the score, so a gap of 1 or 2 questions between two settings may be chance. The report says so.
@@ -370,12 +372,12 @@ rag.reindex(**result.best)   # apply the winner yourself
 
 You can use any chat model that runs in your local Ollama, written as `ollama:<name>`. Cloud models (`-cloud` tags) are refused.
 
-The default `qwen2:0.5b` is small so you can try the library quickly. It is **demo quality** and can give wrong answers.
+The default is `qwen2.5:7b`. It is a 4.7 GB download and needs about 5 to 6 GB of free memory (an estimate); see [the numbers above](#3-the-two-models).
 
-**Recommended for real use: `qwen2.5:3b`, or `qwen2.5:7b` if you have a GPU or a fast computer.**
+**On a small computer, or one without a GPU, choose a smaller model** such as `qwen2.5:3b`. Answers come faster but are worse. `qwen2:0.5b`, the default of version 0.1, is **demo quality** and gives wrong answers often (8 to 13 of 40 test questions right); use it only for a first quick try.
 
 ```bash
-ollama pull qwen2.5:3b             # or qwen2.5:7b
+ollama pull qwen2.5:3b
 ```
 
 ```python
@@ -386,11 +388,11 @@ rag = ChatboxRAG(llm="ollama:qwen2.5:3b")
 
 | Model | Download (about) | Good for |
 |---|---|---|
-| `qwen2:0.5b` (default) | 350 MB | Trying the library |
+| `qwen2:0.5b` | 350 MB | A first quick try only (demo quality) |
 | `qwen2.5:1.5b` | 1 GB | A computer without a GPU |
 | `llama3.2:3b` | 2 GB | A computer without a GPU (slower) |
 | `qwen2.5:3b` | 2 GB | A computer without a GPU (slower) |
-| `qwen2.5:7b` | 4.7 GB | A GPU or a fast computer |
+| `qwen2.5:7b` (default) | 4.7 GB | A GPU or a fast computer |
 | `qwen3.5:9b` | 6.6 GB | A GPU; a thinking model, see below |
 | `llama3.1:8b` | 4.9 GB | A GPU or a fast computer |
 
@@ -543,7 +545,7 @@ Saved folders and `.rag` files can carry prompt rules and settings, which change
 
 - **No OCR.** Scanned PDFs without a text layer cannot be read, and pages without text are skipped.
 - **No chat history.** Each question is answered on its own.
-- **Answer quality depends on the model.** The default one is only for trying it out.
+- **Answer quality depends on the model.** With the default `qwen2.5:7b`, the default settings gave a fully correct answer to 24% of the questions in our test on research papers (see [Choosing settings](#choosing-settings)). Smaller models are worse. Check with your own questions.
 - **Many indexes in one process.** Chroma 1.5 can lose an in-memory index when a process creates many of them (for example many `reindex()` or `compare()` calls): search then returns wrong results without an error. ChatboxRAG works around this by enlarging Chroma's index cache. If it cannot (a newer Chroma, or your program used Chroma's in-memory client before ChatboxRAG), it warns: then use one `ChatboxRAG` object and restart the process now and then. Please [report](https://github.com/ridhotr27/chatboxrag/issues) wrong search results.
 - **`evaluate()` and `compare()` give rough numbers.** The answer check is approximate and search correct looks for the answer's words; see [Limits of the evaluation](#limits-of-the-evaluation).
 

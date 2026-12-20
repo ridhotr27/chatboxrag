@@ -3,6 +3,16 @@
 All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.0] - unreleased
+
+### Changed
+
+- **The default chat model is now `qwen2.5:7b`** (it was `qwen2:0.5b`). Run `ollama pull qwen2.5:7b`
+  (4.7 GB; it needs about 5 to 6 GB of free memory). Without it, `ask()` raises an error that
+  says so. To keep the old model: `ChatboxRAG(llm="ollama:qwen2:0.5b")`. A small computer can use
+  a smaller model such as `qwen2.5:3b`. An index saved with 0.1.0 still opens with the model it was
+  saved with. The embedding model is unchanged (`nomic-embed-text`).
+
 ## [0.1.0] - 2026-12-13
 
 First release. Alpha: the API may change in 0.1.x.

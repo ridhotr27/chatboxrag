@@ -33,7 +33,7 @@ from chatboxrag.types import CheckResult, ModelInfo, ModelStatus, SizeClass
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_LLM = "ollama:qwen2:0.5b"
+DEFAULT_LLM = "ollama:qwen2.5:7b"
 DEFAULT_EMBEDDINGS = "ollama:nomic-embed-text"
 DEFAULT_URL = "http://127.0.0.1:11434"
 

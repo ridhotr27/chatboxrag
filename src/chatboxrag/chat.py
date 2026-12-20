@@ -212,7 +212,7 @@ class ChatboxRAG:
 
         Args:
             llm: ``ollama:<model>``, or a ready LangChain chat model. ``None`` uses
-                ``config.llm``, else ``ollama:qwen2:0.5b``.
+                ``config.llm``, else ``ollama:qwen2.5:7b``.
             embeddings: ``ollama:<model>``, or a ready LangChain embeddings object.
                 ``None`` uses ``config.embeddings``, else ``ollama:nomic-embed-text``.
             config: Settings; anything unset uses its fallback.
@@ -751,7 +751,7 @@ class ChatboxRAG:
             answers: Also ask each question and check the answer (much slower).
             judge_llm: The model that judges answers, ``ollama:<model>`` or a chat model
                 object; ``None`` uses the chat model. A model of size class ``tiny`` (such as
-                the default ``qwen2:0.5b``) is refused as a judge.
+                ``qwen2:0.5b``) is refused as a judge.
 
         Returns:
             An ``EvalReport``; ``print(report)`` shows the summary and what went wrong.
