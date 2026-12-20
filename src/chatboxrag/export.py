@@ -1,4 +1,4 @@
-""".rag files (SPEC §12): one zip file holding an index, written atomically, read as untrusted.
+""".rag files: one zip file holding an index, written atomically, read as untrusted.
 
 A ``.rag`` file is a zip with the members of the plain-file format (``formats.py``) and a
 ``manifest.json``. It contains the document text in plain form: treat it like the documents.

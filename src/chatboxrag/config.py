@@ -55,7 +55,7 @@ from chatboxrag.types import SizeClass
 MODEL_SETTINGS = ("llm", "embeddings")
 
 
-# The fallbacks live in the table in recommend.py (SPEC §6, §7); the names are kept here.
+# The fallbacks live in the table in recommend.py; the names are kept here.
 @dataclass(frozen=True)
 class RAGConfig:
     """Settings chosen by the user. ``None`` means "not set": the fallback is used.
@@ -229,7 +229,7 @@ def _check_whole(name: str, value: object, minimum: int | None) -> None:
 
 
 def _method_default(config: RAGConfig, name: str, fallback: int) -> int:
-    """A fallback that depends on the chosen method (SPEC §6), else the global one."""
+    """A fallback that depends on the chosen method, else the global one."""
     method = config.chunking if isinstance(config.chunking, str) else None
     return METHOD_DEFAULTS.get(method or "", {}).get(name, fallback)
 

@@ -87,7 +87,7 @@ line-length = 100
 src = ["src", "tests"]
 
 [tool.ruff.format]
-# Docs contain hand-formatted Python snippets (e.g. SPEC §7); keep them as written.
+# Docs contain hand-formatted Python snippets; keep them as written.
 exclude = ["*.md"]
 
 [tool.ruff.lint]

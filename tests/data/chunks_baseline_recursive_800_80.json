@@ -1,0 +1,237 @@
+{
+ "_note": "Baseline for the new defaults (recursive, chunk_size=800, chunk_overlap=80). Regenerate only after a deliberate chunking change.",
+ "chunk_size": 800,
+ "chunk_overlap": 80,
+ "documents": {
+  "smoke.pdf": [
+   {
+    "id": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d:0",
+    "text": "Marigold Bicycle Workshop: Visitor and Customer Guide\nMarigold Bicycle Workshop is an invented business used for software testing. The shop\nsits at the end of a narrow lane beside an old water mill, and it is run by a small\nteam of mechanics who enjoy explaining how things work. This guide describes how the\nshop operates, what customers can expect, and how to get in touch.\nOpening hours. The front counter is open from nine in the morning until six in the\nevening, Tuesday through Friday. On Saturdays the doors open at ten and close at\nfour. The workshop is closed every Monday so that the mechanics can order parts,\nclean their benches and calibrate their tools. On public holidays a notice is hung in\nthe window one week ahead.",
+    "file": "smoke.pdf",
+    "file_hash": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d",
+    "page": 1,
+    "page_end": 1
+   },
+   {
+    "id": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d:1",
+    "text": "the window one week ahead.\nBooking a repair. You can book a service at the counter or by leaving a message. A\nmechanic inspects the bicycle with you, writes down every fault that can be seen, and\ngives a written estimate before any work begins. No work that raises the estimate is\ncarried out until you have agreed to it. Simple jobs such as replacing a brake cable\nor patching a tube are often finished while you wait, while wheel rebuilding and\nframe alignment usually take several working days.\nWhat to bring. Please remove baskets, child seats and loose bags before handing over\nyour bicycle. If it has a lock built into the frame, bring the key. Electric bicycles\nmust be left with their battery and charger, because many faults only appear when the",
+    "file": "smoke.pdf",
+    "file_hash": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d",
+    "page": 1,
+    "page_end": 1
+   },
+   {
+    "id": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d:2",
+    "text": "motor is under load. Riders who bring a muddy bicycle are welcome to use the hose in\nthe yard before the inspection.\nThe waiting corner. A bench, a kettle and a shelf of old cycling magazines are\navailable near the window. Children are welcome but must stay out of the repair area,\nwhere sharp tools, solvents and heavy stands are in use. Dogs may wait with their\nowners as long as they are kept on a short lead.\nWeather and access. The lane floods now and then after heavy rain. When that happens,\nuse the footbridge by the mill and wheel your bicycle across. There is a ramp beside\nthe front step for trailers, tandems and adapted cycles, and a rail where you can\nlean a frame while you open the door. Ask a mechanic if you need a hand lifting.",
+    "file": "smoke.pdf",
+    "file_hash": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d",
+    "page": 1,
+    "page_end": 1
+   },
+   {
+    "id": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d:3",
+    "text": "Our workbenches. Each mechanic keeps a personal set of spanners, and shared tools\nhang on a painted board so that a missing one is noticed at once. Used oil and worn\ntyres are collected separately and sent for recycling every few weeks.\nSafety on the premises. Please do not ride inside the yard or through the doorway.\nStands, hoses and open crates can be hard to see, especially in the evening. A first\naid kit hangs beside the sink, and every mechanic knows where to find the\nextinguisher. Tell us at once if you notice a spill or a loose floor tile.",
+    "file": "smoke.pdf",
+    "file_hash": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d",
+    "page": 1,
+    "page_end": 1
+   },
+   {
+    "id": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d:4",
+    "text": "Purchases, returns and payment\nThe shop sells a modest range of lights, bells, tyres, gloves and locks, along with a\nfew refurbished bicycles that the team has rebuilt from donated frames. Every\nrefurbished bicycle is test ridden twice and comes with a card listing the parts that\nwere replaced and the parts that are original.\nRefund policy. If you are not happy with something you bought, you may return it for\na full refund within fourteen days of purchase, provided that you show the receipt\nand the item is unused. Refunds are paid back by the same method that was used to\npay. Opened tubes of grease, cut lengths of chain and items made to order cannot be\nreturned unless they are faulty.\nRepair guarantee. Work done by our mechanics is guaranteed for ninety days. If the",
+    "file": "smoke.pdf",
+    "file_hash": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d",
+    "page": 2,
+    "page_end": 2
+   },
+   {
+    "id": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d:5",
+    "text": "same fault comes back within that period, we fix it again without charging for\nlabour. The guarantee does not cover damage caused by a crash, by flooding or by\nparts that were fitted somewhere else after the repair.\nPaying. We accept cash and bank cards. For jobs expected to cost more than two\nhundred euros, a deposit of one quarter of the estimate is requested before parts are\nordered. The remaining amount is due when the bicycle is collected. We do not offer\ncredit and we do not accept personal cheques.\nMembership. Regular riders can join the Marigold Circle for a small yearly fee.\nMembers receive a ten percent discount on labour, one free safety check each spring\nand early notice of evening classes. Membership belongs to one person and cannot be",
+    "file": "smoke.pdf",
+    "file_hash": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d",
+    "page": 2,
+    "page_end": 2
+   },
+   {
+    "id": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d:6",
+    "text": "passed on, although a member may bring a relative to any class at the member price.\nSecond-hand donations. We gladly accept old frames, wheels and spare parts. Donated\nitems are sorted in the back room, and anything that cannot be made safe is taken\napart for metal recycling. Donors receive a handwritten thank-you card but no money,\nand a donation cannot be reclaimed once the work on it has started.\nFitting advice. A saddle that is too low tires the knees, and handlebars that are too\nfar away strain the back. A mechanic can check your riding position on the stand and\nsuggest small changes before you decide whether any new part is needed at all.\nTyres and tubes. We stock the common sizes for city, touring and children’s bicycles.",
+    "file": "smoke.pdf",
+    "file_hash": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d",
+    "page": 2,
+    "page_end": 2
+   },
+   {
+    "id": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d:7",
+    "text": "Unusual sizes can be ordered from a supplier, which usually adds a few days. Bring\nthe old tyre along if you are unsure, because the numbers printed on its side tell us\nexactly what will fit your rim. We are happy to show you how to mount it yourself.\nWorn valves and perished rim tape are checked at the same time, since either one can\ncause a slow leak that looks like a puncture.",
+    "file": "smoke.pdf",
+    "file_hash": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d",
+    "page": 2,
+    "page_end": 2
+   },
+   {
+    "id": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d:8",
+    "text": "Delivery, contact and community\nHome delivery. Customers who cannot collect their bicycle may ask us to bring it to\nthem with our cargo trike. Delivery costs a flat fee of seven euros for addresses\nwithin ten kilometres of the shop. We do not deliver beyond that distance. Someone\nmust be at home to receive the bicycle and sign the collection slip.\nUncollected bicycles. A finished bicycle is stored free of charge for one month.\nAfter that, a small storage charge is added for each week. We make at least three\nattempts to reach the owner before any bicycle is treated as abandoned and donated to\na local school project.\nGetting in touch. Questions, suggestions and formal complaints can be written to\nhelp@marigold-bikes.example, and a member of the team replies within two working",
+    "file": "smoke.pdf",
+    "file_hash": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d",
+    "page": 3,
+    "page_end": 3
+   },
+   {
+    "id": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d:9",
+    "text": "days. Please include your job number if your message concerns a repair. We do not\ngive price estimates by message, since a fair estimate needs a look at the bicycle.\nEvening classes. On the first Thursday of each month the workshop hosts a class on\nbasic maintenance. Participants learn how to repair a puncture, adjust brakes and\nkeep a chain clean. Tools are provided, and places are limited to eight people so\nthat everyone gets time at a stand.\nLost property. Gloves, keys and water bottles left behind are kept in a wooden box\nunder the counter. Anything not claimed by the end of the season is given to charity.\nPlease label your accessories, which makes it far easier to return them to you.\nVolunteering. Neighbours who like to tinker can help on community afternoons, sorting",
+    "file": "smoke.pdf",
+    "file_hash": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d",
+    "page": 3,
+    "page_end": 3
+   },
+   {
+    "id": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d:10",
+    "text": "bolts, truing donated wheels and brewing tea. No experience is needed, though closed\nshoes are expected and long hair should be tied back near moving chains.\nGroup rides. In the warmer months a relaxed ride leaves from the yard once a\nfortnight. The pace suits beginners, the route follows the river path, and every\nrider brings their own water, a spare tube and a working pair of lights.\nSchool visits. Teachers may arrange for a class to see how a gear system works.\nVisits last about an hour, include a demonstration on a stand and end with a short\nquiz. Each group is limited to twelve pupils with two adults, and sturdy shoes are\nrequired. Pupils may turn the pedals and watch the chain move between sprockets, but",
+    "file": "smoke.pdf",
+    "file_hash": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d",
+    "page": 3,
+    "page_end": 3
+   },
+   {
+    "id": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d:11",
+    "text": "only a mechanic handles the cutting tools. A printed worksheet is given to every\nchild to take home and finish, with drawings of a wheel, a brake and a bell to colour\nin while the others take their turn at the stand.",
+    "file": "smoke.pdf",
+    "file_hash": "720a54bc7a13e6811749b1db0d1232fe3c1e7fa0436019cd8fdc57170931124d",
+    "page": 3,
+    "page_end": 3
+   }
+  ],
+  "sample.pdf": [
+   {
+    "id": "d9ec519ae6ad0d3729aba609b3a3aabfc37d9318497146926bbd086aa79438e2:0",
+    "text": "The Acorn Library is a fictional place used for testing.\nIt opens at nine in the morning and lends books to members for three weeks.",
+    "file": "sample.pdf",
+    "file_hash": "d9ec519ae6ad0d3729aba609b3a3aabfc37d9318497146926bbd086aa79438e2",
+    "page": 1,
+    "page_end": 1
+   },
+   {
+    "id": "d9ec519ae6ad0d3729aba609b3a3aabfc37d9318497146926bbd086aa79438e2:1",
+    "text": "Each member may borrow up to five books at a time.\nLate returns cost two acorns per day.",
+    "file": "sample.pdf",
+    "file_hash": "d9ec519ae6ad0d3729aba609b3a3aabfc37d9318497146926bbd086aa79438e2",
+    "page": 2,
+    "page_end": 2
+   },
+   {
+    "id": "d9ec519ae6ad0d3729aba609b3a3aabfc37d9318497146926bbd086aa79438e2:2",
+    "text": "The reading room has twelve chairs and one very old globe.\nQuiet is requested after noon.",
+    "file": "sample.pdf",
+    "file_hash": "d9ec519ae6ad0d3729aba609b3a3aabfc37d9318497146926bbd086aa79438e2",
+    "page": 4,
+    "page_end": 4
+   }
+  ],
+  "long_doc": [
+   {
+    "id": "longdoc:0",
+    "text": "Marigold Bicycle Workshop: Visitor and Customer Guide\n\nMarigold Bicycle Workshop is an invented business used for software testing. The shop sits at the end of a narrow lane beside an old water mill, and it is run by a small team of mechanics who enjoy explaining how things work. This guide describes how the shop operates, what customers can expect, and how to get in touch.\n\nOpening hours. The front counter is open from nine in the morning until six in the evening, Tuesday through Friday. On Saturdays the doors open at ten and close at four. The workshop is closed every Monday so that the mechanics can order parts, clean their benches and calibrate their tools. On public holidays a notice is hung in the window one week ahead.",
+    "file": "long.txt.pdf",
+    "file_hash": "longdoc",
+    "page": 1,
+    "page_end": 1
+   },
+   {
+    "id": "longdoc:1",
+    "text": "Booking a repair. You can book a service at the counter or by leaving a message. A mechanic inspects the bicycle with you, writes down every fault that can be seen, and gives a written estimate before any work begins. No work that raises the estimate is carried out until you have agreed to it. Simple jobs such as replacing a brake cable or patching a tube are often finished while you wait, while wheel rebuilding and frame alignment usually take several working days.",
+    "file": "long.txt.pdf",
+    "file_hash": "longdoc",
+    "page": 1,
+    "page_end": 1
+   },
+   {
+    "id": "longdoc:2",
+    "text": "What to bring. Please remove baskets, child seats and loose bags before handing over your bicycle. If it has a lock built into the frame, bring the key. Electric bicycles must be left with their battery and charger, because many faults only appear when the motor is under load. Riders who bring a muddy bicycle are welcome to use the hose in the yard before the inspection.\n\nThe waiting corner. A bench, a kettle and a shelf of old cycling magazines are available near the window. Children are welcome but must stay out of the repair area, where sharp tools, solvents and heavy stands are in use. Dogs may wait with their owners as long as they are kept on a short lead.",
+    "file": "long.txt.pdf",
+    "file_hash": "longdoc",
+    "page": 1,
+    "page_end": 1
+   },
+   {
+    "id": "longdoc:3",
+    "text": "Weather and access. The lane floods now and then after heavy rain. When that happens, use the footbridge by the mill and wheel your bicycle across. There is a ramp beside the front step for trailers, tandems and adapted cycles, and a rail where you can lean a frame while you open the door. Ask a mechanic if you need a hand lifting.\n\nOur workbenches. Each mechanic keeps a personal set of spanners, and shared tools hang on a painted board so that a missing one is noticed at once. Used oil and worn tyres are collected separately and sent for recycling every few weeks.",
+    "file": "long.txt.pdf",
+    "file_hash": "longdoc",
+    "page": 1,
+    "page_end": 1
+   },
+   {
+    "id": "longdoc:4",
+    "text": "Safety on the premises. Please do not ride inside the yard or through the doorway. Stands, hoses and open crates can be hard to see, especially in the evening. A first aid kit hangs beside the sink, and every mechanic knows where to find the extinguisher. Tell us at once if you notice a spill or a loose floor tile.",
+    "file": "long.txt.pdf",
+    "file_hash": "longdoc",
+    "page": 1,
+    "page_end": 1
+   },
+   {
+    "id": "longdoc:5",
+    "text": "Purchases, returns and payment\n\nThe shop sells a modest range of lights, bells, tyres, gloves and locks, along with a few refurbished bicycles that the team has rebuilt from donated frames. Every refurbished bicycle is test ridden twice and comes with a card listing the parts that were replaced and the parts that are original.\n\nRefund policy. If you are not happy with something you bought, you may return it for a full refund within fourteen days of purchase, provided that you show the receipt and the item is unused. Refunds are paid back by the same method that was used to pay. Opened tubes of grease, cut lengths of chain and items made to order cannot be returned unless they are faulty.",
+    "file": "long.txt.pdf",
+    "file_hash": "longdoc",
+    "page": 2,
+    "page_end": 2
+   },
+   {
+    "id": "longdoc:6",
+    "text": "Repair guarantee. Work done by our mechanics is guaranteed for ninety days. If the same fault comes back within that period, we fix it again without charging for labour. The guarantee does not cover damage caused by a crash, by flooding or by parts that were fitted somewhere else after the repair.\n\nPaying. We accept cash and bank cards. For jobs expected to cost more than two hundred euros, a deposit of one quarter of the estimate is requested before parts are ordered. The remaining amount is due when the bicycle is collected. We do not offer credit and we do not accept personal cheques.",
+    "file": "long.txt.pdf",
+    "file_hash": "longdoc",
+    "page": 2,
+    "page_end": 2
+   },
+   {
+    "id": "longdoc:7",
+    "text": "Membership. Regular riders can join the Marigold Circle for a small yearly fee. Members receive a ten percent discount on labour, one free safety check each spring and early notice of evening classes. Membership belongs to one person and cannot be passed on, although a member may bring a relative to any class at the member price.\n\nSecond-hand donations. We gladly accept old frames, wheels and spare parts. Donated items are sorted in the back room, and anything that cannot be made safe is taken apart for metal recycling. Donors receive a handwritten thank-you card but no money, and a donation cannot be reclaimed once the work on it has started.",
+    "file": "long.txt.pdf",
+    "file_hash": "longdoc",
+    "page": 2,
+    "page_end": 2
+   },
+   {
+    "id": "longdoc:8",
+    "text": "Fitting advice. A saddle that is too low tires the knees, and handlebars that are too far away strain the back. A mechanic can check your riding position on the stand and suggest small changes before you decide whether any new part is needed at all.\n\nTyres and tubes. We stock the common sizes for city, touring and children's bicycles. Unusual sizes can be ordered from a supplier, which usually adds a few days. Bring the old tyre along if you are unsure, because the numbers printed on its side tell us exactly what will fit your rim. We are happy to show you how to mount it yourself. Worn valves and perished rim tape are checked at the same time, since either one can cause a slow leak that looks like a puncture.",
+    "file": "long.txt.pdf",
+    "file_hash": "longdoc",
+    "page": 2,
+    "page_end": 2
+   },
+   {
+    "id": "longdoc:9",
+    "text": "Delivery, contact and community\n\nHome delivery. Customers who cannot collect their bicycle may ask us to bring it to them with our cargo trike. Delivery costs a flat fee of seven euros for addresses within ten kilometres of the shop. We do not deliver beyond that distance. Someone must be at home to receive the bicycle and sign the collection slip.\n\nUncollected bicycles. A finished bicycle is stored free of charge for one month. After that, a small storage charge is added for each week. We make at least three attempts to reach the owner before any bicycle is treated as abandoned and donated to a local school project.",
+    "file": "long.txt.pdf",
+    "file_hash": "longdoc",
+    "page": 3,
+    "page_end": 3
+   },
+   {
+    "id": "longdoc:10",
+    "text": "Getting in touch. Questions, suggestions and formal complaints can be written to help@marigold-bikes.example, and a member of the team replies within two working days. Please include your job number if your message concerns a repair. We do not give price estimates by message, since a fair estimate needs a look at the bicycle.\n\nEvening classes. On the first Thursday of each month the workshop hosts a class on basic maintenance. Participants learn how to repair a puncture, adjust brakes and keep a chain clean. Tools are provided, and places are limited to eight people so that everyone gets time at a stand.",
+    "file": "long.txt.pdf",
+    "file_hash": "longdoc",
+    "page": 3,
+    "page_end": 3
+   },
+   {
+    "id": "longdoc:11",
+    "text": "Lost property. Gloves, keys and water bottles left behind are kept in a wooden box under the counter. Anything not claimed by the end of the season is given to charity. Please label your accessories, which makes it far easier to return them to you.\n\nVolunteering. Neighbours who like to tinker can help on community afternoons, sorting bolts, truing donated wheels and brewing tea. No experience is needed, though closed shoes are expected and long hair should be tied back near moving chains.\n\nGroup rides. In the warmer months a relaxed ride leaves from the yard once a fortnight. The pace suits beginners, the route follows the river path, and every rider brings their own water, a spare tube and a working pair of lights.",
+    "file": "long.txt.pdf",
+    "file_hash": "longdoc",
+    "page": 3,
+    "page_end": 3
+   },
+   {
+    "id": "longdoc:12",
+    "text": "School visits. Teachers may arrange for a class to see how a gear system works. Visits last about an hour, include a demonstration on a stand and end with a short quiz. Each group is limited to twelve pupils with two adults, and sturdy shoes are required. Pupils may turn the pedals and watch the chain move between sprockets, but only a mechanic handles the cutting tools. A printed worksheet is given to every child to take home and finish, with drawings of a wheel, a brake and a bell to colour in while the others take their turn at the stand.",
+    "file": "long.txt.pdf",
+    "file_hash": "longdoc",
+    "page": 3,
+    "page_end": 3
+   }
+  ]
+ }
+}

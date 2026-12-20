@@ -5,7 +5,7 @@ This module has two jobs that share their numbers:
 * the **table** below holds every default and every recommendation constant, so a later
   evaluation can change them in one place (``chunking.py`` and ``config.py`` import their
   fallbacks from here);
-* ``recommend_settings`` applies the formula of SPEC §7 to plain values. It needs no model
+* ``recommend_settings`` applies the recommendation formula to plain values. It needs no model
   and imports nothing from the rest of the package except the result types.
 """
 
@@ -19,7 +19,7 @@ from chatboxrag.types import Recommendation, SizeClass
 # THE TABLE: every default and recommended number. Change them here and nowhere else.
 # ======================================================================================
 
-# --- fallbacks: what you get when a setting is not set (SPEC §6) -------------------------
+# --- fallbacks: what you get when a setting is not set -------------------------
 CHUNK_SIZE = 800  # characters; recursive, paragraph, paragraph_group, custom methods
 MAX_DEFAULT_OVERLAP = 80  # overlap fallback is about 10% of chunk_size, at most this
 MIN_CHUNK_CHARS = 200
@@ -52,7 +52,7 @@ CHILD_SIZE = 300  # child fallback is min(CHILD_SIZE, chunk_size // 2)
 CHILD_OVERLAP = 40  # child overlap fallback is about 10% of child_size, at most this
 PARENT_CHUNKING = "recursive"
 
-# --- the formula of SPEC §7 ------------------------------------------------------------
+# --- the recommendation formula ------------------------------------------------------------
 FACTUAL_TOKENS = 200  # chunk size for factual questions, in tokens
 ANALYTICAL_TOKENS = 800  # chunk size for analytical questions, in tokens
 EMBEDDING_FRACTION = 0.8  # share of the embedding model's context one chunk may use
@@ -118,7 +118,7 @@ def recommend_settings(
     scanned_ratio: float = 0.0,
     current: Mapping[str, object] | None = None,
 ) -> Recommendation:
-    """Apply the Layer 1 formula (SPEC §7) to plain values.
+    """Apply the Layer 1 formula to plain values.
 
     Args:
         query_style: ``"factual"`` or ``"analytical"``.

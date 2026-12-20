@@ -57,7 +57,7 @@ class EmbeddingModelDef:
 
 
 # qwen3-embedding wants an instruction in front of queries only (its model card);
-# this wording was measured on the pdfQA test (docs/test-notes-2026-12.md).
+# this wording was measured on the pdfQA test.
 QWEN3_QUERY_INSTRUCTION = (
     "Instruct: Given a question about a document, retrieve passages that answer the question\n"
     "Query: "

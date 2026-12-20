@@ -1,4 +1,4 @@
-"""The plain-file index format, shared by save folders (SPEC §11) and ``.rag`` files (§12).
+"""The plain-file index format, shared by save folders and ``.rag`` files.
 
 One place writes and reads every piece, so a folder and a ``.rag`` file cannot drift apart:
 
@@ -90,7 +90,7 @@ _READ_ERRORS = (OSError, EOFError, ValueError, RuntimeError, zlib.error, zipfile
 
 @dataclass(frozen=True)
 class Limits:
-    """Upper bounds applied to every file that is read (SPEC §12).
+    """Upper bounds applied to every file that is read.
 
     Sizes are uncompressed bytes. The ratios compare uncompressed with compressed size of a
     ``.rag`` member and apply only to members of at least ``ratio_floor`` bytes (small members

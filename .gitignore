@@ -22,7 +22,8 @@ htmlcov/
 chroma/
 *.chroma/
 chroma_db/
-*.sqlite3
+*.sqlite*
+*.duckdb*
 index.json
 *.rag
 
@@ -41,6 +42,7 @@ Rencana Implementasi ChatboxRAG.xlsx
 .vscode/
 
 # Evaluation harness: private PDFs, raw results, throwaway venv, questions drawn from them
+evals/
 evals/private/
 evals/results/raw/
 evals/.venv-eval/
@@ -48,5 +50,5 @@ evals/questions.json
 
 # Kept on this machine only, not published
 docs/
-tests/
+linkedin/
 CLAUDE.md

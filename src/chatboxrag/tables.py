@@ -1,4 +1,4 @@
-"""Table import and storage (SPEC §19.5), in DuckDB.
+"""Table import and storage, in DuckDB.
 
 Needs the ``[tables]`` extra. ``duckdb`` and ``openpyxl`` are imported only when a table method
 runs, so the base install never loads them.
@@ -676,7 +676,7 @@ def _count(db: Any, table: str) -> int:
 def _distinct_values(
     db: Any, table: str, columns: Sequence[tuple[str, str]]
 ) -> dict[str, list[str]]:
-    """The most frequent short values of each text column, for routing (§19.6)."""
+    """The most frequent short values of each text column, for routing."""
     out: dict[str, list[str]] = {}
     room = VALUES_BYTES
     for name, kind in columns:

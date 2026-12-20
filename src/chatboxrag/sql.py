@@ -1,4 +1,4 @@
-"""Answering questions from tables (SPEC §19.5): the SQL prompt, the check and the query.
+"""Answering questions from tables: the SQL prompt, the check and the query.
 
 The SQL comes from a model that has read untrusted cells, so it is untrusted too. It runs only
 after ``check_sql`` (one SELECT that uses nothing but the stored tables and known functions) and

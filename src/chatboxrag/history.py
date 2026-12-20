@@ -1,4 +1,4 @@
-"""Chat history in SQLite (SPEC §19.4): storage, the checks on a history file, and merging.
+"""Chat history in SQLite: storage, the checks on a history file, and merging.
 
 A history lives in memory, or in ``history.sqlite`` inside a save folder. A file can come from
 someone else, so it is checked before it is used and never repaired or deleted.

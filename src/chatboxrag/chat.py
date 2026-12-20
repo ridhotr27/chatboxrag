@@ -1204,7 +1204,7 @@ class ChatboxRAG:
     def save(
         self, path: str | Path, *, overwrite: bool = False, include_history: bool = False
     ) -> None:
-        """Write the index to a folder (SPEC §11); ``ChatboxRAG.load`` reads it back.
+        """Write the index to a folder; ``ChatboxRAG.load`` reads it back.
 
         The folder holds the document text, the chunks, the vectors, the prompt rules and the
         current settings in plain files (JSON, JSON lines and raw float32 numbers), and the
@@ -1250,7 +1250,7 @@ class ChatboxRAG:
         include_tables: bool = False,
         overwrite: bool = False,
     ) -> None:
-        """Write the index (or some of its documents) to one ``.rag`` file (SPEC §12).
+        """Write the index (or some of its documents) to one ``.rag`` file.
 
         The file is a zip with the document text, chunks, vectors and stored pages in plain
         form: anyone who can read it can read your documents. By default it contains no
@@ -1334,7 +1334,7 @@ class ChatboxRAG:
         max_history_bytes: int | None = None,
         max_tables_bytes: int | None = None,
     ) -> list[AddResult]:
-        """Add the documents and tables of a ``.rag`` file to this index (SPEC §12).
+        """Add the documents and tables of a ``.rag`` file to this index.
 
         The file is untrusted: it is checked fully, and only tables are ever extracted, to a
         private temporary folder (see ``export.py``); the limits can be raised with the ``max_*``

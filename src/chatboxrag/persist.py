@@ -1,4 +1,4 @@
-"""Save folders (SPEC §11): atomic writing, safe reading, and ``inspect_index``.
+"""Save folders: atomic writing, safe reading, and ``inspect_index``.
 
 A folder holds ``index.json``, ``pages.jsonl``, ``chunks.jsonl``, ``vectors.f32``,
 ``parents.jsonl`` (``parent_child`` only), ``prompts.json``, and ``tables.json`` with
