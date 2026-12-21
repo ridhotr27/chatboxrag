@@ -29,6 +29,7 @@ from chatboxrag.errors import (
     OllamaUnreachableError,
     did_you_mean,
 )
+from chatboxrag.recommend import GPU_TIMEOUT, ModelSize, class_of
 from chatboxrag.types import CheckResult, ModelInfo, ModelStatus, SizeClass
 
 logger = logging.getLogger(__name__)
@@ -150,6 +151,32 @@ def parse_parameter_size(text: str | None) -> float | None:
     return float(match.group(1)) * scale
 
 
+def _tag_size(model: str) -> str | None:
+    """The size in a ``:7b`` style tag, such as ``"7B"``."""
+    tag = re.match(r"(\d+(?:\.\d+)?)([bm])(?![a-z])", _split_tag(model)[1], re.IGNORECASE)
+    return "".join(tag.groups()).upper() if tag else None
+
+
+def known_size(
+    model: str | None, parameter_size: str | None, override: SizeClass | None
+) -> ModelSize:
+    """The size of a chat model for advice about memory; unlike ``size_class`` it never guesses.
+
+    Ollama's parameter count comes first, because it decides how much memory is needed. Then
+    the class the user set, then the tag in the name.
+    """
+    billions = parse_parameter_size(parameter_size)
+    if billions is not None:
+        return ModelSize(str(parameter_size).strip(), billions, class_of(billions))
+    if override:
+        return ModelSize(f"size class {override}", None, override)
+    tag = _tag_size(model) if model else None
+    billions = parse_parameter_size(tag)
+    if billions is None:
+        return ModelSize()
+    return ModelSize(f"{tag} (from its name)", billions, class_of(billions))
+
+
 def size_class(
     model: str, parameter_size: str | None = None, override: SizeClass | None = None
 ) -> SizeClass:
@@ -162,17 +189,8 @@ def size_class(
         return override
     billions = parse_parameter_size(parameter_size)
     if billions is None:
-        tag = re.match(r"(\d+(?:\.\d+)?)([bm])(?![a-z])", _split_tag(model)[1], re.IGNORECASE)
-        billions = parse_parameter_size("".join(tag.groups())) if tag else None
-    if billions is None:
-        return "small"
-    if billions < 2:
-        return "tiny"
-    if billions < 5:
-        return "small"
-    if billions <= 10:
-        return "medium"
-    return "large"
+        billions = parse_parameter_size(_tag_size(model))
+    return "small" if billions is None else class_of(billions)
 
 
 # --- server ----------------------------------------------------------------
@@ -272,6 +290,40 @@ def list_models(url: str) -> list[ModelInfo]:
     except Exception as exc:  # wrong server, bad reply, HTTP error
         raise ModelError(f"unexpected reply from {_redact(url)}: {exc}") from exc
     return sorted(models, key=lambda model: model.name)
+
+
+def gpu_share(url: str, model: str) -> float | None:
+    """The share (0 to 1) of a loaded model that is in GPU memory; it never loads the model.
+
+    ``None`` when the model is not loaded or the server does not say.
+    """
+    try:
+        with closing(make_client(url, GPU_TIMEOUT)) as client:
+            loaded = client.ps().models
+        for entry in loaded:
+            if normalize(str(entry.model or entry.name)) == normalize(model):
+                if not entry.size or entry.size_vram is None:
+                    return None
+                return min(max(int(entry.size_vram) / int(entry.size), 0.0), 1.0)
+    except Exception as exc:  # only a detail of the advice depends on it
+        logger.debug("GPU use could not be read: %s", type(exc).__name__)
+    return None
+
+
+def model_context(url: str, model: str) -> int | None:
+    """The longest context a model supports, or ``None`` if the server does not say."""
+    try:
+        with closing(make_client(url, GPU_TIMEOUT)) as client:
+            return _context_length(client.show(model))
+    except Exception as exc:  # only a hint depends on it
+        logger.debug("the context length could not be read: %s", type(exc).__name__)
+    return None
+
+
+def _context_length(shown: ollama.ShowResponse) -> int | None:
+    info = shown.modelinfo or {}
+    lengths = [value for key, value in info.items() if key.endswith(".context_length")]
+    return int(lengths[0]) if lengths else None
 
 
 def installed_models(base_url: str | None = None) -> list[ModelInfo]:
@@ -423,9 +475,7 @@ class OllamaEmbedder(Embeddings):
         """The context length Ollama reports for the model, if it reports one."""
         if not self._context_read:
             with translate_errors(self.model, self.url):
-                info = self._client.show(self.model).modelinfo or {}
-            lengths = [v for k, v in info.items() if k.endswith(".context_length")]
-            self._context = int(lengths[0]) if lengths else None
+                self._context = _context_length(self._client.show(self.model))
             self._context_read = True
         return self._context
 

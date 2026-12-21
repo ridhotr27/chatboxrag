@@ -27,6 +27,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import unicodedata
 import weakref
 import zipfile
@@ -35,7 +36,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, BinaryIO, ParamSpec, TypeVar
 
-from chatboxrag.catalog import check_meanings
+from chatboxrag.catalog import check_meanings, clean_text
 from chatboxrag.errors import (
     ChatboxRAGError,
     ConfigError,
@@ -43,7 +44,13 @@ from chatboxrag.errors import (
     TableError,
     did_you_mean,
 )
-from chatboxrag.recommend import TABLE_WARN_BYTES
+from chatboxrag.recommend import (
+    CODE_MAX_VALUES,
+    CODE_SCAN_SECONDS,
+    TABLE_WARN_BYTES,
+    ColumnStats,
+    TableStats,
+)
 from chatboxrag.types import TableInfo
 
 TABLE_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
@@ -92,6 +99,14 @@ _MAX_PARTS = 10_000
 _WATCH_SECONDS = 0.5
 _EXCEL_ERRORS = frozenset(
     ("#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#GETTING_DATA")
+)
+
+# Types whose values can be codes, next to VARCHAR.
+_WHOLE_NUMBERS = frozenset(
+    {
+        *("TINYINT", "SMALLINT", "INTEGER", "BIGINT"),
+        *("UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT"),
+    }
 )
 
 _P = ParamSpec("_P")
@@ -346,6 +361,63 @@ class TableStore:
                 name: db.execute(f"SELECT * FROM {quote(name)} LIMIT {count:d}").fetchall()
                 for name in self.names()
             }
+
+    def describe(
+        self, name: str, description: str | None, columns: Mapping[str, object] | None
+    ) -> None:
+        """Change what is said about a table; its data is not touched.
+
+        Args:
+            name: The table.
+            description: The new description, already checked; ``None`` keeps the old one.
+            columns: Meanings to add or replace; ``None`` as a meaning removes it.
+
+        Raises:
+            ConfigError: There is no such table or column, or a meaning is invalid.
+        """
+        with self._lock:
+            record = self._records.get(name) if isinstance(name, str) else None
+            if record is None:
+                raise ConfigError(f"there is no table {name!r}.{did_you_mean(name, self.names())}")
+            info = record.info
+            meanings = _merge_meanings(info, {} if columns is None else columns)
+            if description is None:
+                description = info.description
+            changed = replace(info, description=description, meanings=meanings)
+            self._records[name] = replace(record, info=changed)
+
+    @_guarded
+    def column_stats(
+        self, *, seconds: float = CODE_SCAN_SECONDS
+    ) -> tuple[list[TableStats], int, int]:
+        """Counts for every column without a description. No value leaves this method.
+
+        Counting stops when the time is up.
+
+        Returns:
+            The counts per table; how many of the columns that can hold codes were looked at;
+            and how many of those there are.
+        """
+        records = self.records()
+        todo = [
+            (record.info.name, name, kind)
+            for record in records
+            for name, kind in record.info.columns
+            if name not in record.info.meanings and (kind == "VARCHAR" or kind in _WHOLE_NUMBERS)
+        ]
+        found: dict[tuple[str, str], tuple[int, int]] = {}
+        if todo:
+            with self.query_connection(wait=1.0) as db:
+                found = _count_values(db, todo, seconds)
+        tables = []
+        for info in (record.info for record in records):
+            columns = [
+                ColumnStats(name, kind in _WHOLE_NUMBERS, *found.get((info.name, name), (None, 0)))
+                for name, kind in info.columns
+                if name not in info.meanings
+            ]
+            tables.append(TableStats(info.name, info.n_rows, columns))
+        return tables, len(found), len(todo)
 
     # --- changing ----------------------------------------------------------------------------
 
@@ -711,6 +783,35 @@ def _distinct_values(
     return out
 
 
+def _count_values(
+    db: Any, columns: Sequence[tuple[str, str, str]], seconds: float
+) -> dict[tuple[str, str], tuple[int, int]]:
+    """Per table and column: different values (counting stops early) and the longest text."""
+    found: dict[tuple[str, str], tuple[int, int]] = {}
+    end = time.monotonic() + seconds
+    timer = threading.Timer(seconds, db.interrupt)
+    timer.daemon = True
+    timer.start()
+    try:
+        for table, name, kind in columns:
+            if time.monotonic() >= end:
+                break
+            column = quote(name)
+            length = "max(length(v))" if kind == "VARCHAR" else "0"
+            # LIMIT lets DuckDB stop early in a column with many different values.
+            count, longest = db.execute(
+                f"SELECT count(*), {length} FROM (SELECT DISTINCT {column} AS v "
+                f"FROM {quote(table)} WHERE {column} IS NOT NULL LIMIT {CODE_MAX_VALUES + 1})"
+            ).fetchone()
+            found[table, name] = (int(count), int(longest or 0))
+    except _extra("duckdb").InterruptException:
+        pass  # the time is up
+    finally:
+        timer.cancel()
+        timer.join()  # a late interrupt must not reach a closed connection
+    return found
+
+
 # --- descriptions ------------------------------------------------------------------------------
 
 
@@ -761,6 +862,25 @@ def _explain(
             replace(record, info=replace(record.info, description=description, meanings=mine))
         )
     return out
+
+
+def _merge_meanings(info: TableInfo, columns: Mapping[str, object]) -> dict[str, str]:
+    """The meanings of a table after ``columns``, in the order of its columns."""
+    if not isinstance(columns, Mapping):
+        raise ConfigError("columns= must map column names to their meanings.")
+    names = [name for name, _ in info.columns]
+    known = {name.casefold(): name for name in names}
+    given = check_meanings({k: v for k, v in columns.items() if v is not None}, "columns=")
+    changes: dict[str, str | None] = {}
+    for column, text in [*given.items(), *((k, None) for k, v in columns.items() if v is None)]:
+        found = known.get(clean_text(column).casefold()) if isinstance(column, str) else None
+        if found is None:
+            raise ConfigError(
+                f"table {info.name!r} has no column {column!r}.{did_you_mean(column, names)}"
+            )
+        changes[found] = text
+    merged = {**info.meanings, **changes}
+    return {name: text for name in names if (text := merged.get(name)) is not None}
 
 
 # --- names -------------------------------------------------------------------------------------

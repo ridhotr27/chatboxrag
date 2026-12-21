@@ -257,9 +257,65 @@ embedding 3/3 chunks (100%)
 [DocumentSummary(file='report.pdf', n_pages=3, n_chunks=3, n_parents=0)]
 ```
 
-### `recommend()` is a work in progress
+### Get advice with `recommend()`
 
-`rag.recommend()` is meant to suggest settings for your models and documents. It is still being worked on and its advice has not been verified, so do not rely on it yet.
+`recommend()` suggests settings for your models, your documents and your computer. It never calls or loads a model.
+
+```python
+advice = rag.recommend("analytical")  # or "factual", the default
+print(advice.explain())
+```
+
+For example, with history on, one PDF and one table:
+
+```text
+Recommendation (rule-based, unverified)
+Settings
+  chunk_size = 3200  (in use: 800)
+  top_k = 3  (in use: 4)
+  chunk_overlap = 320  (in use: 80)
+  history_turns = 1  (in use: 3)
+  - analytical questions: about 800 tokens per chunk
+  ...
+Model
+  - ollama:qwen2.5:7b should fit: 34 GB RAM, 12 CPU cores, model 7.6B; advised for this RAM: up to about 14B (rule-based, unverified; GPU use unknown)
+History
+  - history_turns 3 does not fit; use 1: about 423 tokens per turn (assumed), 490 tokens free = num_ctx 4096 - 150 prompt - 256 answer - 3200 for 3 chunks
+Tables
+  - table sales: status looks like a code (whole numbers or text of at most 3 characters, 10 or fewer different values): say what each code means with describe_table('sales', columns={...})
+  - table sales: the name disc_pct is hard to understand: describe it in the same way
+Routing
+  - when the rules are unsure, the chat model chooses between documents and tables (model 7.6B, more than 1B)
+Warnings
+  - min_score is not recommended yet (no universal value); use search() to see scores
+Apply with: configure(**recommendation.settings); then reindex() if needed.
+```
+
+**"Rule-based, unverified"** means that the numbers come from fixed rules, not from tests on your documents. Use them as a starting point and check them with `evaluate()` or `compare()`.
+
+"GPU use unknown" means that the chat model is not loaded at the moment. Ask a question first, and `recommend()` can see whether Ollama runs it on the GPU.
+
+To explain the columns of a table (this also works for a table you already added):
+
+```python
+rag.describe_table("sales", description="Orders per shop", columns={"status": "1 open, 2 paid, 3 sent"})
+rag.describe_document("report.pdf", "Annual report 2024 of the shop")
+```
+
+The model reads the column meanings when it writes the SQL, and both descriptions when it chooses between documents and tables. Columns you do not name keep their meaning, and `None` removes one. Nothing is imported or embedded again; call `save()` to keep the change in a saved index.
+
+To apply the advice in one call:
+
+```python
+advice = rag.recommend("analytical", apply=True)
+print(advice.applied)
+print(advice.skipped)
+```
+
+- Only settings that you did not set yourself are changed. `skipped` lists the others, with your values.
+- The models are never changed. The hints about model size, `num_ctx`, `rewrite_followups` and table columns are never applied.
+- `reindex()` is never run for you. If the index is out of date, `explain()` says so.
+- Calling it again may replace values that it applied before.
 
 ## Choosing settings
 

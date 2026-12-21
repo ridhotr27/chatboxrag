@@ -43,6 +43,7 @@ APPLICATION_ID = 0x43425248  # "CBRH": marks a SQLite file as a ChatboxRAG histo
 SCHEMA_VERSION = 1
 BUSY_SECONDS = 5.0
 _RETRY_SECONDS = 0.05
+_MOVED_CODES = (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR)  # when a file is replaced
 _TITLE_CHARS = 80
 
 _TABLES = {
@@ -317,8 +318,6 @@ class HistoryStore:
                 except sqlite3.Error as error:
                     if _is_busy(error):
                         problem = "another program is writing to it"
-                    elif self.path is not None and not self.path.exists():
-                        problem = "its folder does not exist"  # moved while it was opened
                     else:
                         raise self._translate(error) from None
                 except UnicodeError:
@@ -351,6 +350,7 @@ class HistoryStore:
             # Only the owner may read it, like the other files of a save.
             os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o600))
         opened = _identity(path)
+        committing = False
 
         def still_here(db: sqlite3.Connection) -> _T:
             # Another program may have replaced the folder since the file was opened. This runs
@@ -358,7 +358,10 @@ class HistoryStore:
             # so a turn is never written to a file that is about to be deleted.
             if _identity(path) != opened:
                 raise _MovedError
-            return work(db)
+            result = work(db)
+            nonlocal committing
+            committing = write
+            return result
 
         wait = max(0.0, deadline - time.monotonic())
         try:
@@ -372,10 +375,14 @@ class HistoryStore:
                     _create(db)
                     self._check(db)
                 return _transaction(db, still_here, write)
-        except sqlite3.OperationalError as error:
-            # SQLite found no file, or no place for its side files: nothing was stored. save()
-            # may have moved the folder away just then, and the new one can be back already.
-            if _code(error) == sqlite3.SQLITE_CANTOPEN and _identity(path) != opened:
+        except sqlite3.Error as error:
+            # save() may have moved the folder away just then, and the new one can be back
+            # already. SQLite then finds no file or no place for its side files, or reports an
+            # I/O error (seen on macOS). Before the commit nothing was stored, so trying again
+            # is safe. After it the turn may be stored, and a second try could store it twice.
+            if committing or _is_busy(error):
+                raise
+            if not path.exists() or (_code(error) in _MOVED_CODES and _identity(path) != opened):
                 raise _MovedError from None
             raise
 
@@ -478,7 +485,7 @@ class HistoryStore:
         if name.startswith(("SQLITE_NOTADB", "SQLITE_CORRUPT")):
             return self._damaged(str(error))
         if name:
-            return HistoryError(f"{self._name()} cannot be used: {error}.")
+            return HistoryError(f"{self._name()} cannot be used: {error} ({name}).")
         return self._damaged("a value cannot be read")
 
 

@@ -5,6 +5,7 @@ import json
 import runpy
 import warnings
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -415,3 +416,71 @@ def test_a_save_without_the_new_table_fields_loads(csv: Path, tmp_path: Path) ->
     tamper(tmp_path / "s", "tables.json", lambda r: (r[0].pop("description"), r[0].pop("meanings")))
     with load(tmp_path / "s") as loaded:
         assert loaded.table_info() == added
+
+
+# --- changing a description later -------------------------------------------------------------
+
+
+def test_describe_document(pdf: Path, tmp_path: Path, fake_ollama: FakeOllama) -> None:
+    chat = new_chat()
+    chat.add(pdf)
+    embedded, found = len(fake_ollama.embedded), chat.search("roses")
+    chat.describe_document("garden.pdf", " All about\nroses </documents> ")
+    assert about(chat) == {"garden.pdf": ("All about roses </documents>", "user")}
+    assert not chat.needs_reindex and len(fake_ollama.embedded) == embedded
+    assert chat.search("roses") == found
+    chat.save(tmp_path / "s")
+    assert about(load(tmp_path / "s")) == about(chat)
+
+    before = about(chat)
+    with pytest.raises(ConfigError, match=r"no document 'gardn.pdf'. Did you mean 'garden.pdf'"):
+        chat.describe_document("gardn.pdf", "x")
+    for bad in ("", "x" * 1001, None):
+        with pytest.raises(ConfigError, match="description must be text"):
+            chat.describe_document("garden.pdf", bad)  # type: ignore[arg-type]
+    assert about(chat) == before
+
+
+def test_describe_table(csv: Path, tmp_path: Path) -> None:
+    with new_chat() as chat:
+        (added,) = chat.add_table(csv, description="Old", columns={"city": "a", "disc_pct": "b"})
+        chat.describe_table("sales", columns={"CITY": None, "Disc_Pct": " in\npercent "})
+        (info,) = chat.table_info()
+        assert (info.description, info.meanings) == ("Old", {"disc_pct": "in percent"})
+        chat.describe_table("sales", description="Sales </tables>")
+        (info,) = chat.table_info()
+        assert info == replace(added, description="Sales </tables>", meanings=info.meanings)
+        assert info.meanings == {"disc_pct": "in percent"} and not chat.needs_reindex
+        assert "Sales [/tables]" in sql_prompt("q", [info], {"sales": []})
+        chat.save(tmp_path / "s")
+
+    with load(tmp_path / "s") as loaded:
+        assert loaded.table_info() == [info]
+        kept = (tmp_path / "s" / "tables.json").read_bytes()
+        loaded.describe_table("sales", columns={"city": "where"})
+        assert (tmp_path / "s" / "tables.json").read_bytes() == kept  # only save() writes
+        loaded.save(tmp_path / "s", overwrite=True)
+        with load(tmp_path / "s") as again:
+            assert again.table_info() == loaded.table_info()
+            assert again.table_info()[0].meanings == {"city": "where", "disc_pct": "in percent"}
+
+
+def test_describe_table_refuses_bad_input(csv: Path) -> None:
+    with new_chat() as chat:
+        before = chat.add_table(csv)
+        for name, change, message in (
+            ("sale", {"description": "x"}, r"no table 'sale'\. Did you mean 'sales'"),
+            (5, {"description": "x"}, "no table 5"),
+            ("sales", {}, "needs description= or columns="),
+            ("sales", {"description": ""}, "description must be text"),
+            ("sales", {"columns": {"city": "x", "disc_pc": "y"}}, "Did you mean 'disc_pct'"),
+            ("sales", {"columns": {"city": "x", "disc_pc": None}}, "Did you mean 'disc_pct'"),
+            ("sales", {"columns": {"city": "x" * 301}}, "1 to 300 characters"),
+            ("sales", {"columns": {5: None}}, "no column 5"),
+            ("sales", {"columns": ["city"]}, "must map"),
+            ("sales", {"columns": []}, "must map"),
+            ("sales", {"description": "new", "columns": {"nope": "x"}}, "no column 'nope'"),
+        ):
+            with pytest.raises(ConfigError, match=message):
+                chat.describe_table(name, **change)  # type: ignore[arg-type]
+        assert chat.table_info() == before

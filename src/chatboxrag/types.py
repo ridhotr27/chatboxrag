@@ -375,35 +375,70 @@ class DocumentSummary:
 class Recommendation:
     """Rule-based settings advice from ``ChatboxRAG.recommend()``.
 
-    Nothing is applied: pass ``settings`` to ``configure(**settings)`` to use it.
+    Nothing is applied unless you ask for it with ``recommend(apply=True)``; or pass
+    ``settings`` to ``configure(**settings)``.
 
     Attributes:
         settings: Recommended values by setting name.
         reasons: How each number was reached.
         warnings: Things to know, such as a very small model.
-        current: The values in use for the same settings, for comparison.
+        current: The values in use before anything was applied, for comparison.
+        model_advice: Whether the chat model fits this computer.
+        history_advice: How many earlier turns fit; empty when history is not used.
+        tables_advice: Columns that need a description, and whether the model is big enough;
+            empty without tables. It names tables and columns, never a value.
+        routing_advice: Whether the chat model helps to choose between documents and tables;
+            empty unless there are both.
+        applied: What ``apply=True`` changed; ``None`` without it.
+        skipped: With ``apply=True``: recommended settings that were left alone, with the value
+            in use and the reason.
     """
 
     settings: dict[str, int]
     reasons: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     current: dict[str, Any] = field(default_factory=dict)
+    model_advice: str = ""
+    history_advice: list[str] = field(default_factory=list)
+    tables_advice: list[str] = field(default_factory=list)
+    routing_advice: list[str] = field(default_factory=list)
+    applied: ConfigChange | None = None
+    skipped: list[str] = field(default_factory=list)
 
     def explain(self) -> str:
-        """Readable text: settings (with the current value), reasons and warnings."""
-        lines = ["Recommended settings (rule-based, unverified)"]
+        """Readable text: the settings with their reasons, then the other advice.
+
+        It holds no text from documents, no table values, no prompt rules and no paths.
+        """
+        lines = ["Recommendation (rule-based, unverified)", "Settings"]
+        in_use = "in use" if self.applied is None else "before"
         for name, value in self.settings.items():
             now = self.current.get(name)
             note = ""
             if now is not None:
-                note = "  (in use: same)" if now == value else f"  (in use: {now})"
+                note = f"  ({in_use}: {'same' if now == value else now})"
             lines.append(f"  {name} = {value}{note}")
-        lines.append("Why")
         lines += [f"  - {reason}" for reason in self.reasons]
-        if self.warnings:
-            lines.append("Warnings")
-            lines += [f"  - {warning}" for warning in self.warnings]
-        lines.append("Apply with: configure(**recommendation.settings); then reindex() if needed.")
+        for title, advice in (
+            ("Model", [self.model_advice] if self.model_advice else []),
+            ("History", self.history_advice),
+            ("Tables", self.tables_advice),
+            ("Routing", self.routing_advice),
+            ("Warnings", self.warnings),
+        ):
+            if advice:
+                lines += [title, *(f"  - {line}" for line in advice)]
+        if self.applied is None:
+            lines.append(
+                "Apply with: configure(**recommendation.settings); then reindex() if needed."
+            )
+            return "\n".join(lines)
+        changed = [f"{k}: {old} -> {new}" for k, (old, new) in self.applied.changed.items()]
+        lines.append("Applied: " + (", ".join(changed) or "nothing to change"))
+        if self.skipped:
+            lines += ["Left alone", *(f"  - {line}" for line in self.skipped)]
+        if self.applied.needs_reindex:
+            lines.append("The index is out of date: run reindex().")
         return "\n".join(lines)
 
 
