@@ -495,7 +495,7 @@ def _messy_page() -> str:
 
 
 @pytest.mark.parametrize("join_pages", [False, True])
-@pytest.mark.parametrize("name", ["recursive", "paragraph", "paragraph_group"])
+@pytest.mark.parametrize("name", ["recursive", "paragraph", "paragraph_group", "page"])
 @pytest.mark.parametrize("size", [40, 120, 300, 800])
 def test_chunk_size_is_never_exceeded(name: str, join_pages: bool, size: int) -> None:
     settings = ChunkSettings(

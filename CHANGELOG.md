@@ -26,12 +26,23 @@ All notable changes to this project are listed here. The format follows
   Ollama runs it on the GPU), how many earlier turns fit, which table columns need a description,
   and whether the chat model helps to choose between documents and tables. It is rule-based and
   unverified, and never calls or loads a model.
+- `chunking="page"`: one chunk per page; a page longer than `chunk_size` is split inside the page.
+  `parent_chunking="page"` uses whole pages as parents. Both default to `chunk_size` 3600 and
+  `top_k` 3.
+- `recommend()` looks at the stored documents: page, paragraph and sentence lengths, language per
+  page (English, Indonesian or other), and a dry run of the chunking methods without embedding.
+  It says which method to test with `compare()`, and whether another embedding model suits the
+  language or length of the text. New fields: `documents_advice` and `embedding_advice`. This is
+  advice only and is never applied.
 - `recommend(apply=True)` applies the recommended settings that you did not set yourself. It never
   changes the models and never runs `reindex()`. `Recommendation` has the new fields
   `model_advice`, `history_advice`, `tables_advice`, `routing_advice`, `applied` and `skipped`.
 
 ### Changed
 
+- `recommend()` judges the language of all pages instead of the first 20,000 characters. Mixed text
+  now counts as not English (3 characters per token). The warning about text that is not English is
+  now in `embedding_advice`, and is left out when the embedding model is multilingual.
 - **The default chat model is now `qwen2.5:7b`** (it was `qwen2:0.5b`). Run `ollama pull qwen2.5:7b`
   (4.7 GB; it needs about 5 to 6 GB of free memory). Without it, `ask()` raises an error that
   says so. To keep the old model: `ChatboxRAG(llm="ollama:qwen2:0.5b")`. A small computer can use

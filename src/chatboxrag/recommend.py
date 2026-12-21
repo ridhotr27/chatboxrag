@@ -8,13 +8,14 @@ This module has two jobs that share their numbers:
 * ``recommend_settings`` applies the recommendation formula to plain values. It needs no model
   and imports nothing from the rest of the package except the result types.
 
-The other advice (model size, history, tables, routing) comes from the pure functions at the end.
+The other advice (documents, embedding model, model size, history, tables, routing) comes from
+the pure functions at the end. The numbers about the documents are made in ``docstats.py``.
 """
 
 import math
 import re
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from chatboxrag.errors import ConfigError
@@ -57,6 +58,12 @@ CHILD_SIZE = 300  # child fallback is min(CHILD_SIZE, chunk_size // 2)
 CHILD_OVERLAP = 40  # child overlap fallback is about 10% of child_size, at most this
 PARENT_CHUNKING = "recursive"
 
+# page, and parent_child with whole pages as parents. 3 chunks of 3,600 characters are about
+# 3,600 tokens: the most that fits the default num_ctx. That is 1,200 tokens per chunk, below
+# the 2,048 of nomic-embed-text.
+PAGE_CHUNK_SIZE = 3600  # a longer page is split
+PAGE_TOP_K = 3
+
 # --- the recommendation formula ------------------------------------------------------------
 FACTUAL_TOKENS = 200  # chunk size for factual questions, in tokens
 ANALYTICAL_TOKENS = 800  # chunk size for analytical questions, in tokens
@@ -72,7 +79,44 @@ CHARS_PER_TOKEN_EN = 4  # used to turn the recommended tokens into characters
 CHARS_PER_TOKEN_OTHER = 3
 BUDGET_CHARS_PER_TOKEN = 3  # cautious estimate for the context budget check
 SCANNED_PAGE_WARNING = 0.2  # warn when more pages than this share have no text
+
+# --- language of the documents -------------------------------------------------------------
 MIN_ENGLISH_STOPWORD_SHARE = 0.12  # share of common English words in English prose
+MIN_INDONESIAN_STOPWORD_SHARE = 0.12  # the same for Indonesian
+MIN_LANGUAGE_WORDS = 50  # a page with fewer words is not judged
+MAIN_LANGUAGE_SHARE = 0.8  # above this share of the pages it is the language, else "mixed"
+
+# --- statistics of the documents and the dry run of the chunking methods (unverified) ------
+STATS_MAX_PAGES = 1_000  # with more pages or characters, evenly spread pages are used
+STATS_MAX_CHARS = 5_000_000
+JUDGED_PAGE_CHARS = 200  # shorter pages (such as titles) say nothing about paragraphs
+RELIABLE_PAGE_SHARE = 0.8  # share of pages with blank lines that makes paragraphs reliable
+HEADING_CHARS = 80  # a paragraph below this length is probably a heading
+LONG_PARAGRAPH_SHARE = 0.2  # "many long paragraphs": this share is longer than chunk_size
+SHORT_PARAGRAPH_CHARS = 400  # "mostly short": the median is at most this
+DRY_RUN_GROUP = (2, 1)  # group_size and overlap_paragraphs of paragraph_group
+DRY_RUN_MIN_TOKENS = 100  # a sensible chunk has at least this many tokens
+DRY_RUN_MAX_TOKENS = 1_000  # ... and at most this many, or what the embedding model reads well
+PAGES_FIT_SHARE = 0.8  # page chunks are an option when this share of the pages fits
+LONG_PAGE_SHARE = 0.1  # advise a longer context when more pages than this are too long
+
+# --- embedding model (unverified) ----------------------------------------------------------
+SMALL_EMBEDDER_GB = 8  # with less memory only the smallest model is named
+BIG_EMBEDDER_GB = 32  # from here on (or on a GPU) the big model may be named
+
+
+@dataclass(frozen=True)
+class EmbedderChoice:
+    """An embedding model that may be named: multilingual, with a long context."""
+
+    name: str
+    max_tokens: int
+
+
+# In order of preference.
+EMBEDDER = EmbedderChoice("bge-m3", 8192)
+SMALL_EMBEDDER = EmbedderChoice("qwen3-embedding:0.6b", 32768)
+BIG_EMBEDDER = EmbedderChoice("qwen3-embedding:4b", 32768)
 
 # --- size of the chat model (unverified) ---------------------------------------------------
 # Billions of parameters: below 2 is tiny, below 5 small, up to 10 medium, above that large.
@@ -126,15 +170,19 @@ ABBREVIATIONS = frozenset({"cd", "dt", "amt", "qty", "pct", "nm", "nr"})
 EMBED_BATCH_SIZE = 32  # texts per embedding request
 
 # Per-method fallbacks that differ from the global ones (a value the user sets always wins).
+# The keys come from ``method_key``.
+PAGE_PARENTS = "parent_child with page parents"
 METHOD_DEFAULTS: dict[str, dict[str, int]] = {
     "parent_child": {"chunk_size": PARENT_CHUNK_SIZE, "top_k": PARENT_TOP_K},
+    "page": {"chunk_size": PAGE_CHUNK_SIZE, "top_k": PAGE_TOP_K},
+    PAGE_PARENTS: {"chunk_size": PAGE_CHUNK_SIZE, "top_k": PAGE_TOP_K},
 }
 
 # ======================================================================================
 
 QUERY_STYLES = ("factual", "analytical")
 # Methods that use ``chunk_overlap`` (the others would ignore and warn about it).
-OVERLAP_METHODS = ("recursive",)
+OVERLAP_METHODS = ("recursive", "page")
 
 _STOPWORDS = frozenset(
     {
@@ -146,16 +194,43 @@ _STOPWORDS = frozenset(
 )
 
 
-def detect_language(text: str) -> str:
-    """Guess ``"en"`` or ``"other"`` from the share of common English words.
+_INDONESIAN_STOPWORDS = frozenset(
+    {
+        *("ada", "adalah", "agar", "akan", "anda", "antara", "apa", "atau", "bagi", "bahwa"),
+        *("banyak", "bisa", "dalam", "dan", "dapat", "dari", "dengan", "di", "dia", "harus"),
+        *("hanya", "ini", "itu", "jika", "juga", "kami", "karena", "ke", "kepada", "kita"),
+        *("lebih", "maka", "mereka", "namun", "oleh", "pada", "para", "saat", "saja", "saya"),
+        *("sebagai", "sebuah", "secara", "sehingga", "semua", "seperti", "serta", "setiap"),
+        *("sudah", "telah", "tentang", "tersebut", "tidak", "untuk", "yang"),
+    }
+)
+LANGUAGES = {"en": "English", "id": "Indonesian", "other": "other"}
 
-    Text with too few words to judge counts as English, so no false warning appears.
+
+def method_key(chunking: object, parent_chunking: str | None) -> str:
+    """The key of a chunking method in ``METHOD_DEFAULTS``; ``None`` is the default method."""
+    if chunking is None:
+        return "recursive"
+    if not isinstance(chunking, str):
+        return "a Chunker object"
+    if chunking == "parent_child" and parent_chunking == "page":
+        return PAGE_PARENTS
+    return chunking
+
+
+def page_language(text: str) -> str | None:
+    """Guess ``"en"``, ``"id"`` or ``"other"`` from the share of common words.
+
+    ``None`` when there are too few words to judge.
     """
     words = re.findall(r"[^\W\d_]+", text.casefold())
-    if len(words) < 50:
-        return "en"
-    share = sum(1 for word in words if word in _STOPWORDS) / len(words)
-    return "en" if share >= MIN_ENGLISH_STOPWORD_SHARE else "other"
+    if len(words) < MIN_LANGUAGE_WORDS:
+        return None
+    english = sum(word in _STOPWORDS for word in words) / len(words)
+    indonesian = sum(word in _INDONESIAN_STOPWORDS for word in words) / len(words)
+    if indonesian >= MIN_INDONESIAN_STOPWORD_SHARE and indonesian > english:
+        return "id"
+    return "en" if english >= MIN_ENGLISH_STOPWORD_SHARE else "other"
 
 
 def recommend_settings(
@@ -167,6 +242,7 @@ def recommend_settings(
     embedding_max_tokens: int | None,
     language: str = "en",
     method: str = "recursive",
+    page_parents: bool = False,
     parameter_size: str | None = None,
     scanned_ratio: float = 0.0,
     current: Mapping[str, object] | None = None,
@@ -179,8 +255,9 @@ def recommend_settings(
         num_ctx: Context window sent to Ollama.
         max_tokens: Maximum answer length.
         embedding_max_tokens: Context of the embedding model; ``None`` if unknown.
-        language: ``"en"`` or anything else.
+        language: ``"en"`` or anything else (``"mixed"`` too).
         method: The chunking method in use; decides which settings are returned.
+        page_parents: Whether ``parent_child`` uses whole pages as parents.
         parameter_size: Parameter count as Ollama reports it, for the messages only.
         scanned_ratio: Share of pages without extractable text.
         current: The settings in use, shown next to the recommendation.
@@ -195,12 +272,19 @@ def recommend_settings(
     reasons: list[str] = []
     warnings: list[str] = []
 
-    chunk = FACTUAL_TOKENS if query_style == "factual" else ANALYTICAL_TOKENS
-    reasons.append(f"{query_style} questions: about {chunk} tokens per chunk")
+    per_token = CHARS_PER_TOKEN_EN if language == "en" else CHARS_PER_TOKEN_OTHER
+    whole_pages = method == "page" or (method == "parent_child" and page_parents)
+    if whole_pages:  # the kind of question does not change the size of a page
+        chunk = PAGE_CHUNK_SIZE // per_token
+        reasons.append(f"whole pages: up to {PAGE_CHUNK_SIZE} characters per chunk")
+    else:
+        chunk = FACTUAL_TOKENS if query_style == "factual" else ANALYTICAL_TOKENS
+        reasons.append(f"{query_style} questions: about {chunk} tokens per chunk")
 
     embedding = embedding_max_tokens or UNKNOWN_EMBEDDING_TOKENS
     limit = int(embedding * EMBEDDING_FRACTION)
-    if chunk > limit:
+    # Page parents are not embedded, only their children are.
+    if chunk > limit and not (whole_pages and method == "parent_child"):
         chunk = limit
         reasons.append(
             f"chunk capped at {limit} tokens: {EMBEDDING_FRACTION:.0%} of the "
@@ -226,11 +310,11 @@ def recommend_settings(
     if chunk > budget // 2:
         chunk = max(budget // 2, 1)
         reasons.append(f"chunk lowered to {chunk} tokens so that at least 2 chunks fit")
-    top_k = min(max(budget // chunk, MIN_TOP_K), MAX_TOP_K)
-    reasons.append(f"top_k {top_k}: budget // chunk, kept between {MIN_TOP_K} and {MAX_TOP_K}")
+    most = PAGE_TOP_K if whole_pages else MAX_TOP_K
+    top_k = min(max(budget // chunk, MIN_TOP_K), most)
+    reasons.append(f"top_k {top_k}: budget // chunk, kept between {MIN_TOP_K} and {most}")
     overlap = 0 if chunk < MIN_OVERLAP_TOKENS else round(chunk * OVERLAP_FRACTION)
 
-    per_token = CHARS_PER_TOKEN_EN if language == "en" else CHARS_PER_TOKEN_OTHER
     chunk_size = chunk * per_token
     reasons.append(f"{per_token} characters per token for this language: chunk_size {chunk_size}")
 
@@ -240,6 +324,8 @@ def recommend_settings(
         settings["child_size"] = child
         settings["child_overlap"] = min(CHILD_OVERLAP, child // 10)
         reasons.append("parent_child: chunk_size is the parent; children are searched")
+    elif whole_pages:  # used only where a long page is split
+        settings["chunk_overlap"] = min(MAX_DEFAULT_OVERLAP, chunk_size // 10)
     elif method in OVERLAP_METHODS:
         settings["chunk_overlap"] = overlap * per_token
 
@@ -255,15 +341,332 @@ def recommend_settings(
             f"{scanned_ratio:.0%} of the pages have no extractable text; they may be scans "
             "(OCR is not supported)"
         )
-    if language != "en":
-        warnings.append(
-            "the text does not look English; consider a multilingual embedding model such as "
-            "bge-m3 (reindex() is needed after changing it)"
-        )
     warnings.append(
         "min_score is not recommended yet (no universal value); use search() to see scores"
     )
     return Recommendation(settings, reasons, warnings, dict(current or {}))
+
+
+# --- documents -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MethodScore:
+    """The dry run of one chunking method: numbers only.
+
+    Attributes:
+        method: Name of the method.
+        sizes: Its sizes, for display, such as ``"800/300"``.
+        chunks: Pieces that would be embedded.
+        parents: Parents of ``parent_child``.
+        in_range: Share of the pieces the model reads that have a sensible size.
+        range_tokens: That range.
+        uncut: Share of paragraphs inside one piece; ``None`` when paragraphs are not reliable.
+    """
+
+    method: str
+    sizes: str
+    chunks: int
+    in_range: float
+    range_tokens: tuple[int, int]
+    parents: int | None = None
+    uncut: float | None = None
+
+
+@dataclass(frozen=True)
+class DocumentStats:
+    """Numbers about the stored pages. It holds no text and no file names.
+
+    Attributes:
+        documents: Stored documents.
+        pages: Pages with text.
+        empty_pages: Pages without text.
+        looked_at: Pages the numbers below come from; fewer than ``pages`` for a sample.
+        page_median: Median page length in characters.
+        page_p90: 90% of the pages are at most this long.
+        judged_pages: Pages long enough to look for paragraphs.
+        blank_share: Share of the judged pages with blank lines between paragraphs.
+        paragraph_median: Median paragraph length.
+        paragraph_p90: 90% of the paragraphs are at most this long.
+        heading_share: Share of very short paragraphs.
+        long_share: Share of paragraphs longer than ``long_limit``.
+        long_limit: The ``chunk_size`` that ``long_share`` was counted with.
+        sentence_median: Median sentence length.
+        languages: Pages per language (``en``, ``id``, ``other``), without the unjudged ones.
+        pages_fit: Share of the pages that the embedding model reads well; ``None`` if its
+            limit is not known.
+        pages_too_long: Share of the pages above its real limit; ``None`` if not known.
+        scores: The dry run.
+    """
+
+    documents: int = 0
+    pages: int = 0
+    empty_pages: int = 0
+    looked_at: int = 0
+    page_median: int = 0
+    page_p90: int = 0
+    judged_pages: int = 0
+    blank_share: float = 0.0
+    paragraph_median: int = 0
+    paragraph_p90: int = 0
+    heading_share: float = 0.0
+    long_share: float = 0.0
+    long_limit: int = CHUNK_SIZE
+    sentence_median: int = 0
+    languages: Mapping[str, int] = field(default_factory=dict)
+    pages_fit: float | None = None
+    pages_too_long: float | None = None
+    scores: Sequence[MethodScore] = ()
+
+    @property
+    def reliable(self) -> bool:
+        """Whether the paragraph borders come from blank lines on enough pages."""
+        return self.judged_pages > 0 and self.blank_share >= RELIABLE_PAGE_SHARE
+
+    @property
+    def language(self) -> str:
+        """``"en"``, ``"id"``, ``"other"`` or ``"mixed"``; English if nothing could be judged."""
+        total = sum(self.languages.values())
+        if not total:
+            return "en"
+        name, count = max(self.languages.items(), key=lambda item: item[1])
+        return name if count / total > MAIN_LANGUAGE_SHARE else "mixed"
+
+    @property
+    def empty_share(self) -> float:
+        """Share of all pages that have no text."""
+        total = self.pages + self.empty_pages
+        return self.empty_pages / total if total else 0.0
+
+
+def _language_shares(stats: DocumentStats) -> str:
+    total = sum(stats.languages.values())
+    return ", ".join(
+        f"{label} {stats.languages.get(name, 0) / total:.0%}" for name, label in LANGUAGES.items()
+    )
+
+
+def _count(number: int, word: str) -> str:
+    return f"{number} {word}{'' if number == 1 else 's'}"
+
+
+def documents_advice(
+    stats: DocumentStats,
+    *,
+    method: str,
+    top_k: int,
+    num_ctx: int,
+    max_tokens: int,
+    embedding_max_tokens: int | None,
+) -> list[str]:
+    """What the documents look like, the dry run, and which chunking method to test.
+
+    Args:
+        stats: The numbers.
+        method: The chunking method in use.
+        top_k: Chunks given to the model.
+        num_ctx: Context window.
+        max_tokens: Maximum answer length.
+        embedding_max_tokens: Context of the embedding model; ``None`` if unknown.
+    """
+    if not stats.pages:
+        return []
+    lines = [
+        f"{_count(stats.pages, 'page')} with text in {_count(stats.documents, 'document')}, "
+        f"{stats.empty_pages} without text; page length: median {stats.page_median}, 90% up to "
+        f"{stats.page_p90} characters"
+    ]
+    if stats.looked_at < stats.pages:
+        lines.append(
+            f"the numbers below come from {_count(stats.looked_at, 'page')}, spread evenly over "
+            "all documents"
+        )
+    if stats.languages:
+        mixed = " (mixed)" if stats.language == "mixed" else ""
+        lines.append(f"language: {_language_shares(stats)}{mixed}")
+    else:
+        lines.append("language: not judged, the pages have too few words")
+
+    if not stats.judged_pages:
+        lines.append("paragraphs: not judged, the pages are too short")
+    else:
+        found = f"paragraphs: blank lines on {stats.blank_share:.0%} of the pages, so the borders "
+        lines.append(
+            found + "are reliable"
+            if stats.reliable
+            else found + f"are {'partly ' if stats.blank_share else ''}guesses from line lengths "
+            f"(reliable from {RELIABLE_PAGE_SHARE:.0%})"
+        )
+        guessed = "" if stats.reliable else " (guessed)"
+        lines.append(
+            f"paragraph length{guessed}: median {stats.paragraph_median}, 90% up to "
+            f"{stats.paragraph_p90} characters; {stats.heading_share:.0%} under {HEADING_CHARS} "
+            f"(headings), {stats.long_share:.0%} over chunk_size {stats.long_limit}; sentences: "
+            f"median {stats.sentence_median}"
+        )
+    lines += [_score_line(score, about=stats.looked_at < stats.pages) for score in stats.scores]
+    if not stats.reliable:
+        lines.append(
+            "paragraph and paragraph_group are not scored, and uncut paragraphs are not counted: "
+            "the paragraph borders are not reliable"
+        )
+    lines.append(
+        _method_advice(
+            stats, method, top_k, num_ctx - PROMPT_OVERHEAD - max_tokens, embedding_max_tokens
+        )
+    )
+    if stats.pages_fit is not None and stats.pages_fit >= PAGES_FIT_SHARE:
+        lines.append(
+            f'{stats.pages_fit:.0%} of the pages fit the embedding model: chunking="page", or '
+            '"parent_child" with parent_chunking="page", are options to test'
+        )
+    lines.append("confirm with compare() on a few of your own questions")
+    return lines
+
+
+def _score_line(score: MethodScore, about: bool) -> str:
+    counted = "about " if about else ""
+    if score.parents is None:
+        counted += _count(score.chunks, "chunk")
+    else:
+        children = "1 child" if score.chunks == 1 else f"{score.chunks} children"
+        counted += f"{children} in {_count(score.parents, 'parent')}"
+    low, high = score.range_tokens
+    line = (
+        f"dry run, {score.method} ({score.sizes}): {counted}, {score.in_range:.0%} of {low} to "
+        f"{high} tokens"
+    )
+    return line if score.uncut is None else f"{line}, {score.uncut:.0%} of paragraphs uncut"
+
+
+def _method_advice(
+    stats: DocumentStats, method: str, top_k: int, usable: int, embedding_max_tokens: int | None
+) -> str:
+    """The chunking method that fits the paragraphs. Advice only; it is never applied."""
+    shown = _show(method, 60)
+    if not stats.reliable:
+        why = "it does not depend on paragraph borders"
+        if method == "recursive":
+            return f"keep recursive: {why}"
+        if method in ("paragraph", "paragraph_group"):
+            return f"recursive is safer than {method} here: {why}"
+        return f"keep {shown}, or use recursive: {why}"
+    if stats.long_share >= LONG_PARAGRAPH_SHARE:
+        embedding = embedding_max_tokens or UNKNOWN_EMBEDDING_TOKENS
+        room = min(int(embedding * EMBEDDING_FRACTION), usable // max(top_k, 1))
+        size = min(math.ceil(stats.paragraph_p90 / 100) * 100, room * BUDGET_CHARS_PER_TOKEN)
+        size = size // 100 * 100
+        larger = f", or a larger chunk_size such as {size}" if size > stats.long_limit else ""
+        verb = "keep" if method == "paragraph" else "try"
+        return (
+            f"many long paragraphs ({stats.long_share:.0%} over {stats.long_limit} characters): "
+            f'{verb} chunking="paragraph"{larger}'
+        )
+    if stats.paragraph_median <= SHORT_PARAGRAPH_CHARS:
+        group, overlap = DRY_RUN_GROUP
+        return (
+            f"mostly short paragraphs (median {stats.paragraph_median} characters): try "
+            f'chunking="paragraph_group", group_size={group}, overlap_paragraphs={overlap}'
+        )
+    return f"no method stands out for these paragraphs: keep {shown}"
+
+
+# --- embedding model -----------------------------------------------------------------------
+
+
+def embedding_advice(
+    model: str | None,
+    *,
+    multilingual: bool,
+    max_tokens: int | None,
+    embedded_chars: int | None,
+    stats: DocumentStats,
+    installed: Collection[str] | None,
+    ram_bytes: int | None,
+    gpu: float | None = None,
+) -> list[str]:
+    """Whether the embedding model suits the documents and the computer. Never applied.
+
+    Args:
+        model: Name in Ollama; ``None`` for a ready-made object, which gets no advice.
+        multilingual: Whether the model is known to read many languages.
+        max_tokens: Its real input limit; ``None`` if unknown.
+        embedded_chars: Longest text the chunking in use sends to it; ``None`` if unknown.
+        stats: Numbers about the documents.
+        installed: Names of the installed models; ``None`` if Ollama did not say.
+        ram_bytes: Memory of the computer that runs Ollama; ``None`` if unknown.
+        gpu: Share of the loaded chat model that is in GPU memory; ``None`` if unknown.
+    """
+    if model is None:
+        return []
+    name = model.casefold().removesuffix(":latest")
+    label = f"ollama:{_show(model, 80)}"
+    have = None if installed is None else {m.casefold().removesuffix(":latest") for m in installed}
+    memory = None if ram_bytes is None else ram_bytes / BYTES_PER_GB
+    low = memory is not None and memory < SMALL_EMBEDDER_GB
+    on_gpu = gpu is not None and gpu > GPU_MOSTLY
+    big = not low and (on_gpu or (memory is not None and memory >= BIG_EMBEDDER_GB))
+
+    def show(choice: EmbedderChoice) -> str:
+        if have is None:
+            state = "Ollama could not be asked whether it is installed"
+        elif choice.name in have:
+            state = "installed"
+        else:
+            state = f"not installed: ollama pull {choice.name}"
+        return f"ollama:{choice.name} ({state})"
+
+    def pick() -> EmbedderChoice | None:
+        """The first installed choice with a longer input, else the first one."""
+        choices = [SMALL_EMBEDDER] if low else [EMBEDDER, SMALL_EMBEDDER]
+        choices += [BIG_EMBEDDER] if big else []
+        fits = [c for c in choices if c.name != name and c.max_tokens > (max_tokens or 0)]
+        return next((c for c in fits if have and c.name in have), fits[0] if fits else None)
+
+    after = "reindex() is needed after changing it"
+    language = stats.language
+    if not stats.languages:
+        text = ""
+    elif language == "mixed":
+        text = f"the text is mixed ({_language_shares(stats)})"
+    else:
+        share = stats.languages[language] / sum(stats.languages.values())
+        known = "not English or Indonesian" if language == "other" else LANGUAGES[language]
+        text = f"the text is {share:.0%} {known}"
+    tokens = None
+    if embedded_chars is not None:
+        tokens = math.ceil(embedded_chars / BUDGET_CHARS_PER_TOKEN)
+    problems = []
+    if language != "en" and not multilingual:
+        problems.append(f"{text} and {label} is not known to be multilingual")
+    if tokens is not None and max_tokens is not None and tokens > max_tokens:
+        problems.append(f"chunks of up to {tokens} tokens may not fit {label} (limit {max_tokens})")
+
+    lines = []
+    chosen = None
+    if problems:
+        chosen = pick()
+        use = f"use {show(chosen)}; {after}" if chosen else "use a smaller chunk_size"
+        lines.append(f"{'; '.join(problems)}: {use}")
+    else:
+        facts = [text] if text else []
+        if tokens is not None:
+            facts.append(f"chunks have up to {tokens} tokens")
+        facts.append(f"its limit is {max_tokens}" if max_tokens else "its limit is not known")
+        lines.append(f"{label} fits: {', '.join(facts)}")
+        if (stats.pages_too_long or 0) > LONG_PAGE_SHARE and (longer := pick()):
+            chosen = longer
+            lines.append(
+                f"{stats.pages_too_long:.0%} of the pages are longer than its limit, which matters "
+                f"only for whole pages as chunks: then use {show(longer)}; {after}"
+            )
+    bigger = name.startswith("qwen3-embedding") and name != SMALL_EMBEDDER.name
+    if big and chosen is not BIG_EMBEDDER and not bigger:
+        lines.append(
+            f"this computer may also run {show(BIG_EMBEDDER)}: it found more than "
+            f"nomic-embed-text in one test, but indexing was about 10 times slower; {after}"
+        )
+    return lines
 
 
 # --- size of the chat model ----------------------------------------------------------------
@@ -644,10 +1047,19 @@ def settings_to_apply(
     return {name: value for name, value in settings.items() if name not in kept}, skipped
 
 
-def outdated_by(changes: Collection[str], recommended: Collection[str]) -> list[str]:
-    """Applied recommendations that no longer make sense after the user changes ``changes``."""
+def outdated_by(
+    changes: Collection[str], recommended: Collection[str], *, new_method: bool = False
+) -> list[str]:
+    """Applied recommendations that no longer make sense after the user changes ``changes``.
+
+    With ``new_method`` the chunking method changes too: the applied sizes were made for the
+    old one, so they all go back to automatic.
+    """
+    sizes = ("chunk_size", "top_k", *_GOES_WITH) if new_method else ()
     return [
         name
-        for name, others in _GOES_WITH.items()
-        if name in recommended and name not in changes and any(o in changes for o in others)
+        for name in dict.fromkeys((*sizes, *_GOES_WITH))
+        if name in recommended
+        and name not in changes
+        and (name in sizes or any(other in changes for other in _GOES_WITH[name]))
     ]

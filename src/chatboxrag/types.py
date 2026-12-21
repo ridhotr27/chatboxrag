@@ -389,6 +389,10 @@ class Recommendation:
             empty without tables. It names tables and columns, never a value.
         routing_advice: Whether the chat model helps to choose between documents and tables;
             empty unless there are both.
+        documents_advice: Numbers about the stored documents, a dry run of the chunking methods
+            and which method to test; empty without documents. It never quotes the text.
+        embedding_advice: Whether the embedding model suits the text and this computer; empty for
+            a ready-made embedding object. It is never applied.
         applied: What ``apply=True`` changed; ``None`` without it.
         skipped: With ``apply=True``: recommended settings that were left alone, with the value
             in use and the reason.
@@ -402,6 +406,8 @@ class Recommendation:
     history_advice: list[str] = field(default_factory=list)
     tables_advice: list[str] = field(default_factory=list)
     routing_advice: list[str] = field(default_factory=list)
+    documents_advice: list[str] = field(default_factory=list)
+    embedding_advice: list[str] = field(default_factory=list)
     applied: ConfigChange | None = None
     skipped: list[str] = field(default_factory=list)
 
@@ -420,7 +426,9 @@ class Recommendation:
             lines.append(f"  {name} = {value}{note}")
         lines += [f"  - {reason}" for reason in self.reasons]
         for title, advice in (
+            ("Documents", self.documents_advice),
             ("Model", [self.model_advice] if self.model_advice else []),
+            ("Embedding", self.embedding_advice),
             ("History", self.history_advice),
             ("Tables", self.tables_advice),
             ("Routing", self.routing_advice),

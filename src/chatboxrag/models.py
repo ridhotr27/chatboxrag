@@ -74,6 +74,21 @@ _EMBEDDING_MODELS = {
 }
 
 
+# Embedding models trained on many languages, by their model cards.
+_MULTILINGUAL = frozenset(
+    {
+        *("bge-m3", "qwen3-embedding", "nomic-embed-text-v2-moe"),
+        *("snowflake-arctic-embed2", "embeddinggemma"),
+    }
+)
+
+
+def is_multilingual(model: str) -> bool:
+    """Whether an embedding model is known to read many languages, by its name."""
+    name = _split_tag(model)[0].rsplit("/", 1)[-1].lower()
+    return name in _MULTILINGUAL or "multilingual" in name
+
+
 def embedding_definition(model: str) -> EmbeddingModelDef:
     """Return the definition for a model name, ignoring its tag."""
     return _EMBEDDING_MODELS.get(_split_tag(model)[0], EmbeddingModelDef())
@@ -524,6 +539,8 @@ class ModelChecker:
         self._size_override = size_override
         # Billions of parameters of the chat model, as the server said at the last check.
         self.llm_billions: float | None = None
+        # Names of the installed models at the last check; ``None`` if the server did not say.
+        self.installed: list[str] | None = None
         # Roles not yet confirmed as usable.
         self._unconfirmed = {role for role, name in self._names.items() if name is not None}
 
@@ -565,6 +582,7 @@ class ModelChecker:
                 self._unconfirmed.add(role)
         llm, embeddings = statuses["llm"], statuses["embeddings"]
         self.llm_billions = parse_parameter_size(llm.parameter_size)
+        self.installed = [model.name for model in installed] if reachable else None
         ok = reachable is not False and False not in (llm.installed, embeddings.installed)
         if failure:
             logger.debug("model check failed: %s", failure)

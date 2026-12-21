@@ -304,7 +304,7 @@ MESSAGES = [
     ),
     (
         {"parent_chunking": "paragrap"},
-        r"parent_chunking must be one of recursive, paragraph; got 'paragrap'\. "
+        r"parent_chunking must be one of recursive, paragraph, page; got 'paragrap'\. "
         r"Did you mean 'paragraph'\?",
     ),
     (

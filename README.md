@@ -234,7 +234,9 @@ ConfigChange(changed={'top_k': (4, 3)}, needs_reindex=False)
 | `temperature` | 0 | Higher gives more varied answers |
 | `max_tokens` | 256 | Longest answer |
 | `num_ctx` | 4096 | Context window of the model |
-| `chunking` | `recursive` | Also `paragraph`, `paragraph_group`, `parent_child` |
+| `chunking` | `recursive` | Also `paragraph`, `paragraph_group`, `page`, `parent_child` |
+
+`chunking="page"` makes one chunk per page. A page longer than `chunk_size` is split inside the page, and pages are never joined. Its own defaults are `chunk_size` 3600 and `top_k` 3, the most that fits the default `num_ctx`; `parent_child` with `parent_chunking="page"` has the same. Raise `num_ctx` before you raise them, or when history is on.
 
 ### Rebuild the index
 
@@ -266,7 +268,7 @@ advice = rag.recommend("analytical")  # or "factual", the default
 print(advice.explain())
 ```
 
-For example, with history on, one PDF and one table:
+For example, with history on, 14 PDFs and one table:
 
 ```text
 Recommendation (rule-based, unverified)
@@ -277,8 +279,22 @@ Settings
   history_turns = 1  (in use: 3)
   - analytical questions: about 800 tokens per chunk
   ...
+Documents
+  - 208 pages with text in 14 documents, 0 without text; page length: median 3594, 90% up to 4653 characters
+  - language: English 99%, Indonesian 0%, other 1%
+  - paragraphs: blank lines on 0% of the pages, so the borders are guesses from line lengths (reliable from 80%)
+  ...
+  - dry run, recursive (800): 1079 chunks, 91% of 100 to 1000 tokens
+  - dry run, page (3600): 311 chunks, 88% of 100 to 1000 tokens
+  ...
+  - keep recursive: it does not depend on paragraph borders
+  - 94% of the pages fit the embedding model: chunking="page", or "parent_child" with parent_chunking="page", are options to test
+  - confirm with compare() on a few of your own questions
 Model
   - ollama:qwen2.5:7b should fit: 34 GB RAM, 12 CPU cores, model 7.6B; advised for this RAM: up to about 14B (rule-based, unverified; GPU use unknown)
+Embedding
+  - ollama:nomic-embed-text fits: the text is 99% English, chunks have up to 267 tokens, its limit is 2048
+  ...
 History
   - history_turns 3 does not fit; use 1: about 423 tokens per turn (assumed), 490 tokens free = num_ctx 4096 - 150 prompt - 256 answer - 3200 for 3 chunks
 Tables
@@ -292,6 +308,10 @@ Apply with: configure(**recommendation.settings); then reindex() if needed.
 ```
 
 **"Rule-based, unverified"** means that the numbers come from fixed rules, not from tests on your documents. Use them as a starting point and check them with `evaluate()` or `compare()`.
+
+**Documents** shows numbers about your PDFs, never their text. The dry run cuts the stored text with each chunking method, without embedding it. It counts the chunks, how many have a sensible size and, when the paragraphs are reliable, how many paragraphs stay in one piece. Many PDFs have no blank lines between paragraphs. Then the paragraph methods are not scored, because the borders are only guesses.
+
+**Embedding** names another embedding model when your text is not English or is too long for the one in use, and prefers models you have installed. It knows English and Indonesian; everything else is "other".
 
 "GPU use unknown" means that the chat model is not loaded at the moment. Ask a question first, and `recommend()` can see whether Ollama runs it on the GPU.
 
@@ -313,7 +333,7 @@ print(advice.skipped)
 ```
 
 - Only settings that you did not set yourself are changed. `skipped` lists the others, with your values.
-- The models are never changed. The hints about model size, `num_ctx`, `rewrite_followups` and table columns are never applied.
+- The models and the chunking method are never changed. The hints about documents, embedding models, model size, `num_ctx`, `rewrite_followups` and table columns are never applied.
 - `reindex()` is never run for you. If the index is out of date, `explain()` says so.
 - Calling it again may replace values that it applied before.
 

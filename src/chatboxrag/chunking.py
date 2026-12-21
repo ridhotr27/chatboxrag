@@ -39,7 +39,7 @@ from chatboxrag.recommend import (  # noqa: F401  (re-exported for config.py and
 CHUNKING = "recursive"
 JOIN_PAGES = False
 
-PARENT_METHODS = ("recursive", "paragraph")
+PARENT_METHODS = ("recursive", "paragraph", "page")
 
 # Every chunking setting of RAGConfig, in a fixed order.
 CHUNK_SETTING_NAMES = (
@@ -90,7 +90,8 @@ class ChunkSettings:
 
     Attributes:
         chunk_size: Maximum chunk length in characters (a hard limit).
-        chunk_overlap: Characters shared by neighbouring chunks (``recursive``).
+        chunk_overlap: Characters shared by neighbouring chunks (``recursive``, and ``page``
+            when a page is split).
         join_pages: Join the pages before splitting, so chunks may span pages.
         min_chunk_chars: Shorter paragraphs are joined to a neighbour.
         group_size: Paragraphs per chunk (``paragraph_group``).
@@ -98,8 +99,8 @@ class ChunkSettings:
         overlap_sentences: Sentences repeated when a long paragraph is split.
         child_size: Maximum child length (``parent_child``).
         child_overlap: Characters shared by neighbouring children (``parent_child``).
-        parent_chunking: How ``parent_child`` builds parents: ``"recursive"`` or
-            ``"paragraph"``.
+        parent_chunking: How ``parent_child`` builds parents: ``"recursive"``,
+            ``"paragraph"`` or ``"page"``.
     """
 
     chunk_size: int = CHUNK_SIZE
@@ -506,6 +507,11 @@ def _trim(text: str, start: int, end: int) -> Span | None:
     return (start, end) if start < end else None
 
 
+def has_blank_lines(text: str) -> bool:
+    """Whether blank lines separate paragraphs; otherwise ``paragraph_spans`` guesses."""
+    return _BLANK_LINE.search(text) is not None
+
+
 def paragraph_spans(text: str) -> list[Span]:
     """Paragraphs of one page.
 
@@ -513,7 +519,7 @@ def paragraph_spans(text: str) -> list[Span]:
     heuristic is used: a line that ends with ``. ! ? :`` and is shorter than 70% of
     the 75th-percentile line length ends a paragraph.
     """
-    if _BLANK_LINE.search(text):
+    if has_blank_lines(text):
         bounds = [0]
         for match in _BLANK_LINE.finditer(text):
             bounds += [match.start(), match.end()]
@@ -658,12 +664,16 @@ class _BuiltinChunker:
         """The settings that affect this method's output."""
         return {key: getattr(self._settings, key) for key in self._keys}
 
+    @property
+    def _joins_pages(self) -> bool:
+        return self._settings.join_pages
+
     def chunk(self, pages: Sequence[Page]) -> list[TextChunk]:
         """Split the pages into chunks of at most ``chunk_size`` characters."""
         size = self._settings.chunk_size
         pieces = [
             piece
-            for segment in _segments(pages, self._settings.join_pages)
+            for segment in _segments(pages, self._joins_pages)
             for piece in self._split(segment)
         ]
         too_long = [len(p.text) for p in pieces if len(p.text) > size]
@@ -771,17 +781,43 @@ class ParagraphGroupChunker(_BuiltinChunker):
         return spans
 
 
+class PageChunker(_BuiltinChunker):
+    """One chunk per page. A page longer than ``chunk_size`` is split inside the page.
+
+    The split uses the recursive splitter, and ``chunk_overlap`` applies only there. Pages are
+    never joined, so ``join_pages`` is not used.
+    """
+
+    name = "page"
+    _keys = ("chunk_size", "chunk_overlap")
+    _joins_pages = False
+
+    def __init__(self, settings: ChunkSettings | None = None) -> None:
+        """Use ``settings``, or the fallbacks (3,600 characters)."""
+        super().__init__(
+            settings or ChunkSettings(chunk_size=METHOD_DEFAULTS["page"]["chunk_size"])
+        )
+
+    def _spans(self, segment: _Segment) -> list[Span]:
+        s = self._settings
+        whole = _trim(segment.text, 0, len(segment.text))
+        if whole is None or whole[1] - whole[0] <= s.chunk_size:
+            return [whole] if whole else []
+        return _splitter_spans(segment.text, s.chunk_size, s.chunk_overlap)
+
+
 _PARENT_CLASSES: dict[str, type[_BuiltinChunker]] = {
     "recursive": RecursiveChunker,
     "paragraph": ParagraphChunker,
+    "page": PageChunker,
 }
 
 
 class ParentChildChunker(_BuiltinChunker):
     """Parents of up to ``chunk_size`` characters, each cut into children.
 
-    Parents come from ``parent_chunking`` (``recursive`` or ``paragraph``). Children
-    come from the recursive splitter run on the parent text (``child_size``,
+    Parents come from ``parent_chunking`` (``recursive``, ``paragraph`` or ``page``).
+    Children come from the recursive splitter run on the parent text (``child_size``,
     ``child_overlap``), so a child never crosses a parent border. A parent no longer
     than ``child_size`` has one child equal to it.
     """
@@ -802,9 +838,15 @@ class ParentChildChunker(_BuiltinChunker):
     @property
     def settings(self) -> dict[str, Any]:
         """The settings that affect the output, including the parent method's own."""
-        keys = ["chunk_size", "child_size", "child_overlap", "parent_chunking", "join_pages"]
+        keys = ["chunk_size", "child_size", "child_overlap", "parent_chunking"]
+        if "join_pages" in self._parent._keys:
+            keys.append("join_pages")
         keys += [key for key in self._parent._keys if key not in keys]
         return {key: getattr(self._settings, key) for key in keys}
+
+    @property
+    def _joins_pages(self) -> bool:
+        return self._parent._joins_pages
 
     def chunk(self, pages: Sequence[Page]) -> list[TextChunk]:
         """Split the pages into children that carry their parent."""
@@ -839,8 +881,34 @@ class ParentChildChunker(_BuiltinChunker):
         return pieces
 
 
-for _cls in (RecursiveChunker, ParagraphChunker, ParagraphGroupChunker, ParentChildChunker):
+for _cls in (
+    RecursiveChunker,
+    ParagraphChunker,
+    ParagraphGroupChunker,
+    PageChunker,
+    ParentChildChunker,
+):
     register_chunker(_cls.name, _cls)
+
+
+def page_borders(chunker: Chunker, page: Page) -> tuple[list[Span], list[Span], int]:
+    """How a built-in method cuts one page, without making chunks (for the dry run).
+
+    Returns:
+        The paragraphs of the page, the pieces the model would read (parents for
+        ``parent_child``) and the number of pieces that would be embedded.
+    """
+    if not isinstance(chunker, _BuiltinChunker):
+        raise TypeError("page_borders needs a built-in chunker")
+    segment = _segments([page], join_pages=False)[0]
+    if isinstance(chunker, ParentChildChunker):
+        return (
+            segment.paragraphs,
+            chunker._parent._spans(segment),
+            len(chunker._split(segment)),
+        )
+    spans = chunker._spans(segment)
+    return segment.paragraphs, spans, len(spans)
 
 
 def embedded_size(chunker: Chunker, settings: ChunkSettings) -> int:
