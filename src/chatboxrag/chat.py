@@ -76,6 +76,7 @@ from chatboxrag.graph import (
     select_sources,
     stream_answer,
 )
+from chatboxrag.hardware import read_hardware
 from chatboxrag.history import HISTORY_FILE, HistoryStore, ImportedHistory, record_stream
 from chatboxrag.ingest import (
     Progress,
@@ -94,8 +95,12 @@ from chatboxrag.models import (
     ModelChecker,
     OllamaEmbedder,
     build_chat_model,
+    gpu_share,
+    is_local,
+    known_size,
     list_models,
     missing_message,
+    model_context,
     normalize,
     parse_model_name,
     redact_url,
@@ -114,7 +119,20 @@ from chatboxrag.prompts import (
     validate_rule,
     warn_if_large,
 )
-from chatboxrag.recommend import detect_language, recommend_settings
+from chatboxrag.recommend import (
+    HISTORY_TURNS,
+    ModelSize,
+    TableStats,
+    detect_language,
+    history_advice,
+    model_advice,
+    num_ctx_hint,
+    outdated_by,
+    recommend_settings,
+    routing_advice,
+    settings_to_apply,
+    tables_advice,
+)
 from chatboxrag.routing import (
     JUDGE_MIN_BILLIONS,
     ROUTE_MAX_TOKENS,
@@ -133,6 +151,7 @@ from chatboxrag.types import (
     ConfigChange,
     DocumentSummary,
     EvalReport,
+    ModelStatus,
     Recommendation,
     Route,
     SessionInfo,
@@ -280,6 +299,7 @@ class ChatboxRAG:
         self._target_name = embeddings_name
         self._target_label = self._embeddings_label
         self._checker = ModelChecker(url, llm_name, embeddings_name, self._settings.llm_size_class)
+        self._recommended: set[str] = set()  # settings from recommend(apply=True)
         self._chunk_size_checked = False
         # Seconds and PDF pages spent building the index by add()/reindex(), and the
         # documents they cover; evaluate() reports it only if they match the index.
@@ -486,6 +506,24 @@ class ChatboxRAG:
             AddResult(step.file, step.status, counts[step.file_hash], step.indexed_as)
             for step in plan
         ]
+
+    def describe_document(self, file: str, description: str) -> None:
+        """Change the description of an indexed document.
+
+        Nothing is embedded again and the index does not become out of date.
+        ``document_info()`` shows the result; ``save()`` keeps it.
+
+        Args:
+            file: Name of the document, as in ``documents``.
+            description: What the document is about, in 1 to 1,000 characters.
+
+        Raises:
+            ConfigError: The document is not indexed, or the description is invalid.
+        """
+        hashes = {doc.file: doc.file_hash for doc in self._store.documents()}
+        if not isinstance(file, str) or file not in hashes:
+            raise ConfigError(f"there is no document {file!r}.{did_you_mean(file, hashes)}")
+        self._store.describe(hashes[file], check_description(description))
 
     def _summaries(self, docs: Sequence[LoadedPDF]) -> dict[str, str]:
         """Descriptions by the chat model, by file hash; not where the user wrote one."""
@@ -1212,6 +1250,36 @@ class ChatboxRAG:
         require_extra()
         return [record.info for record in self._tables.records()]
 
+    def describe_table(
+        self,
+        name: str,
+        *,
+        description: str | None = None,
+        columns: Mapping[str, str | None] | None = None,
+    ) -> None:
+        """Change the description or the column meanings of a stored table.
+
+        The data is not read again and the index does not become out of date. ``table_info()``
+        shows the result; ``save()`` keeps it.
+
+        Args:
+            name: The table.
+            description: What the table holds, in up to 1,000 characters; ``None`` keeps the
+                description it has.
+            columns: What columns mean, as in ``add_table()``. Columns you do not name keep
+                their meaning; ``None`` as a meaning removes it.
+
+        Raises:
+            ExtraNotInstalledError: The ``[tables]`` extra is not installed.
+            ConfigError: There is no such table or column, a text is invalid, or nothing was
+                given to change. Nothing is changed then.
+        """
+        require_extra()
+        if description is None and columns is None:
+            raise ConfigError("describe_table() needs description= or columns=.")
+        about = None if description is None else check_description(description)
+        self._tables.describe(name, about, columns)
+
     def remove_table(self, name: str) -> bool:
         """Delete a table. Returns ``False`` if there is none with that name."""
         require_extra()
@@ -1911,27 +1979,64 @@ class ChatboxRAG:
             else None,
         )
 
-    def recommend(self, query_style: str = "factual") -> Recommendation:
-        """Advice on chunk size, overlap and ``top_k`` (rule-based, not applied).
+    def recommend(self, query_style: str = "factual", *, apply: bool = False) -> Recommendation:
+        """Advice on settings, model size, history, tables and routing (rule-based, unverified).
 
-        Apply it with ``configure(**recommendation.settings)``. The advice uses the size
-        of the chat model, the context window, the embedding model's limit and the
-        language of the stored text. Ollama is asked for the first and the third if it
-        is reachable; otherwise names and tables are used.
+        No model is called or loaded. The advice uses the size of the chat model, the context
+        window, the embedding model's limit, the language of the stored text, the memory of
+        this computer and what the index holds. Ollama is asked for some of it if it is
+        reachable; otherwise names and fixed values are used.
 
         Args:
             query_style: ``"factual"`` (short answers from one place) or ``"analytical"``.
+            apply: Pass the recommended ``settings`` to ``configure()``, but only those you did
+                not set yourself. The models are never changed and ``reindex()`` is never run:
+                ``applied.needs_reindex`` and ``explain()`` say when it is needed. Calling it
+                again may replace values it applied before.
 
         Raises:
             ConfigError: ``query_style`` is not one of the two styles.
         """
-        status = self._checker.check().llm
+        checked = self._checker.check()
+        status, settings = checked.llm, self._settings
+        advice = self._recommend_chunks(query_style, status, checked.server_reachable is not False)
+        size = known_size(self._llm_name, status.parameter_size, settings.llm_size_class)
+
+        share = supported = None
+        if self._llm_name is not None and status.installed:
+            share = gpu_share(self._url, self._llm_name)
+            if self._config.num_ctx is None:
+                supported = model_context(self._url, self._llm_name)
+        hint = num_ctx_hint(settings.num_ctx, supported)
+        hardware = read_hardware()
+        advice = replace(
+            advice,
+            reasons=[*advice.reasons, *([hint] if hint else [])],
+            model_advice=model_advice(
+                self._model_label,
+                size,
+                ram_bytes=hardware.ram_bytes,
+                cpu_count=hardware.cpu_count,
+                gpu=share,
+                local=is_local(self._url),
+            ),
+        )
+        advice = self._recommend_history(advice, size, status.size_class or self._size_class)
+        if self._tables.names():
+            advice = self._recommend_tables(advice, size, status.parameter_size)
+        return self._apply_recommendation(advice) if apply else advice
+
+    def _recommend_chunks(
+        self, query_style: str, status: ModelStatus, reachable: bool
+    ) -> Recommendation:
+        """The chunk settings for the stored documents."""
         embeddings = self._target_embeddings
         embedding_tokens: int | None = None
         if isinstance(embeddings, OllamaEmbedder):
             embedding_tokens = embeddings.definition.max_tokens
-            with contextlib.suppress(ChatboxRAGError):  # unreachable: keep the table value
-                embedding_tokens = embeddings.context_length() or embedding_tokens
+            if reachable:
+                with contextlib.suppress(ChatboxRAGError):  # keep the table value
+                    embedding_tokens = embeddings.context_length() or embedding_tokens
         docs = self._store.stored_documents()
         sample = ""
         for doc in docs:
@@ -1940,12 +2045,11 @@ class ChatboxRAG:
                     sample += page.text + "\n"
         total = sum(doc.page_count for doc in docs)
         empty = sum(doc.page_count - len(doc.pages) for doc in docs)
-        settings = self._settings
         return recommend_settings(
             query_style=query_style,
             size_class=status.size_class or self._size_class,
-            num_ctx=settings.num_ctx,
-            max_tokens=settings.max_tokens,
+            num_ctx=self._settings.num_ctx,
+            max_tokens=self._settings.max_tokens,
             embedding_max_tokens=embedding_tokens,
             language=detect_language(sample),
             method=self._chunker.name,
@@ -1953,6 +2057,91 @@ class ChatboxRAG:
             scanned_ratio=empty / total if total else 0.0,
             current=self._values(),
         )
+
+    def _recommend_history(
+        self, advice: Recommendation, size: ModelSize, model_class: SizeClass
+    ) -> Recommendation:
+        """Add the advice on earlier turns, if history is on or was set up."""
+        settings, chosen = self._settings, self._user_set()
+        if not settings.history and not chosen & {"history_turns", "rewrite_followups"}:
+            return advice
+        turns: list[Turn] = []
+        try:
+            turns = self._history.turns(self._session_id) if self._session_id else []
+            turns = turns or self._history.all_turns()
+        except HistoryError as error:  # a size is assumed instead
+            logger.warning("the chat history could not be read: %s", error)
+        used = {**advice.current, **self._applicable(advice)[0]}
+        lines, advised = history_advice(
+            wanted=settings.history_turns if "history_turns" in chosen else HISTORY_TURNS,
+            num_ctx=settings.num_ctx,
+            max_tokens=settings.max_tokens,
+            top_k=used["top_k"],
+            chunk_size=used["chunk_size"],
+            stored=history_pairs(turns, settings.max_tokens),
+            rewrite=settings.rewrite_followups,
+            tiny=model_class == "tiny",
+            size=size,
+            history_on=settings.history,
+        )
+        changed = dict(advice.settings)
+        if advised is not None and advised != settings.history_turns:
+            changed["history_turns"] = advised
+        return replace(advice, settings=changed, history_advice=lines)
+
+    def _recommend_tables(
+        self, advice: Recommendation, size: ModelSize, parameter_size: str | None
+    ) -> Recommendation:
+        """Add the advice on tables, and on choosing between them and the documents."""
+        tables: list[TableStats] = []
+        notes = []
+        try:
+            tables, seen, total = self._tables.column_stats()
+            if seen < total:
+                notes.append(
+                    f"only {seen} of {total} table columns were checked for codes (time limit)"
+                )
+        except ChatboxRAGError as error:
+            logger.warning("the table columns could not be checked: %s", error)
+            notes.append("the tables could not be read, so their columns were not checked")
+        routing: list[str] = []
+        if self._store.count():
+            routing = routing_advice(
+                judge_on=self._route_judge() is not None,
+                parameter_size=parameter_size,
+                override=self._settings.llm_size_class,
+                minimum=JUDGE_MIN_BILLIONS,
+            )
+        return replace(
+            advice,
+            tables_advice=tables_advice(size, tables),
+            routing_advice=routing,
+            warnings=[*advice.warnings, *notes],
+        )
+
+    def _user_set(self) -> set[str]:
+        """Settings the user chose, without those that ``recommend(apply=True)`` applied."""
+        return set(explicit_settings(self._config)) - self._recommended
+
+    def _applicable(self, advice: Recommendation) -> tuple[dict[str, int], list[str]]:
+        """The recommended settings that may be applied, and notes on the others."""
+        names = [name for name in advice.settings if name in CHUNK_SETTING_NAMES]
+        return settings_to_apply(
+            advice.settings,
+            advice.current,
+            self._user_set(),
+            ignored_settings(self._settings.chunking, self._chunker, names),
+        )
+
+    def _apply_recommendation(self, advice: Recommendation) -> Recommendation:
+        """Apply what the user did not set."""
+        wanted, skipped = self._applicable(advice)
+        change = ConfigChange({}, self.needs_reindex)
+        # Nothing to change: configure() would only make the values in use explicit.
+        if any(advice.current[name] != value for name, value in wanted.items()):
+            change = self._configure(wanted, stacklevel=4)
+            self._recommended |= set(wanted)
+        return replace(advice, applied=change, skipped=skipped)
 
     # --- internals -------------------------------------------------------------------
 
@@ -2093,6 +2282,8 @@ class ChatboxRAG:
     def _configure(self, settings: dict[str, Any], stacklevel: int) -> ConfigChange:
         """Prepare everything that can fail, then commit it in one block."""
         changes = dict(settings)
+        # An applied overlap or child size was made for the applied chunk size.
+        changes.update(dict.fromkeys(outdated_by(settings, self._recommended)))
         new_model = changes.pop("llm", _KEEP)
         new_embeddings = changes.pop("embeddings", _KEEP)
         old, old_chunker = self._settings, self._chunker
@@ -2106,6 +2297,7 @@ class ChatboxRAG:
 
         # --- commit: nothing below can fail -------------------------------------------
         self._config, self._settings, self._chunker = config, resolved, chunker
+        self._recommended -= set(changes)
         if new_model is not _KEEP or llm is not self._llm:
             self._llm, self._llm_name = llm, llm_name
             self._model_label = _label(llm, llm_name)

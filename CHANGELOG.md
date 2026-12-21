@@ -20,6 +20,16 @@ All notable changes to this project are listed here. The format follows
   the headings and the frequent words, or by the chat model with `add(describe="model")`;
   `document_info()` shows it.
 
+- `describe_table()` and `describe_document()` change the description of a table or document that
+  is already in the index, and the meanings of table columns. Nothing is imported or embedded again.
+- `recommend()` gives more advice: whether the chat model fits this computer (memory, and whether
+  Ollama runs it on the GPU), how many earlier turns fit, which table columns need a description,
+  and whether the chat model helps to choose between documents and tables. It is rule-based and
+  unverified, and never calls or loads a model.
+- `recommend(apply=True)` applies the recommended settings that you did not set yourself. It never
+  changes the models and never runs `reindex()`. `Recommendation` has the new fields
+  `model_advice`, `history_advice`, `tables_advice`, `routing_advice`, `applied` and `skipped`.
+
 ### Changed
 
 - **The default chat model is now `qwen2.5:7b`** (it was `qwen2:0.5b`). Run `ollama pull qwen2.5:7b`

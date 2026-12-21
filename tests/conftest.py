@@ -14,6 +14,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from pydantic import Field
 
+from chatboxrag.hardware import Hardware
 from chatboxrag.history import HistoryStore
 
 DIMENSION = 256
@@ -102,9 +103,10 @@ class StreamingFakeChatModel(FakeChatModel):
 
 
 class FakeOllama:
-    """Stands in for ``ollama.Client``: list, show and embed.
+    """Stands in for ``ollama.Client``: list, show, ps and embed.
 
-    ``models`` maps a listed name to its parameter size. Set ``down`` to make the
+    ``models`` maps a listed name to its parameter size; ``loaded`` maps a loaded one to
+    its size and the part in GPU memory (``None``: not reported). Set ``down`` to make the
     server unreachable, or ``embed_error`` to make embedding fail.
     """
 
@@ -114,6 +116,7 @@ class FakeOllama:
             "qwen2.5:7b": "7.6B",
             "qwen2:0.5b": "494.03M",
         }
+        self.loaded: dict[str, tuple[int, int | None]] = {}
         self.down = False
         self.context_length: int | None = 2048
         self.embed_error: Exception | None = None
@@ -147,6 +150,14 @@ class FakeOllama:
         info = {} if self.context_length is None else {"x.context_length": self.context_length}
         return ollama.ShowResponse.model_validate({"model_info": info})
 
+    def ps(self) -> ollama.ProcessResponse:
+        self._call("ps")
+        entries = [
+            {"model": name, "size": size, "size_vram": vram}
+            for name, (size, vram) in self.loaded.items()
+        ]
+        return ollama.ProcessResponse.model_validate({"models": entries})
+
     def embed(self, model: str, input: Sequence[str], **kwargs: object) -> ollama.EmbedResponse:
         self._call("embed")
         self._require(model)
@@ -169,6 +180,13 @@ def fake_ollama(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch)
         monkeypatch.setattr("chatboxrag.models.make_client", make_client)
         monkeypatch.delenv("OLLAMA_HOST", raising=False)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def fake_hardware(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test depends on the computer it runs on."""
+    computer = Hardware(16_000_000_000, 8, "test")
+    monkeypatch.setattr("chatboxrag.chat.read_hardware", lambda: computer)
 
 
 @pytest.fixture
