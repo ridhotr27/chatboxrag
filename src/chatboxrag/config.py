@@ -48,6 +48,7 @@ from chatboxrag.recommend import (
     TABLE_TIMEOUT,
     TEMPERATURE,
     TOP_K,
+    method_key,
 )
 from chatboxrag.types import SizeClass
 
@@ -62,18 +63,19 @@ class RAGConfig:
 
     Attributes:
         chunk_size: Maximum chunk length in characters, in every chunking method.
-        chunk_overlap: Characters shared by neighbouring chunks (``recursive``).
-        chunking: ``"recursive"``, ``"paragraph"``, ``"paragraph_group"``, another
-            registered name, or a ``Chunker`` object.
-        join_pages: Join pages before splitting, so a chunk may span pages.
+        chunk_overlap: Characters shared by neighbouring chunks (``recursive``, and ``page``
+            when a page is split).
+        chunking: ``"recursive"``, ``"paragraph"``, ``"paragraph_group"``, ``"page"``,
+            ``"parent_child"``, another registered name, or a ``Chunker`` object.
+        join_pages: Join pages before splitting, so a chunk may span pages (not for ``page``).
         min_chunk_chars: Paragraphs shorter than this are joined to a neighbour.
         group_size: Paragraphs per chunk for ``paragraph_group``.
         overlap_paragraphs: Paragraphs repeated in the next group.
         overlap_sentences: Sentences repeated when a long paragraph is split.
         child_size: Maximum child length for ``parent_child``.
         child_overlap: Characters shared by neighbouring children (``parent_child``).
-        parent_chunking: How ``parent_child`` builds parents: ``"recursive"`` or
-            ``"paragraph"``.
+        parent_chunking: How ``parent_child`` builds parents: ``"recursive"``,
+            ``"paragraph"`` or ``"page"``.
         top_k: Number of chunks (for ``parent_child``: parents) given to the model.
         min_score: Minimum similarity (-1 to 1) needed to answer; ``None`` is off.
         temperature: Randomness of the model.
@@ -232,8 +234,8 @@ def _check_whole(name: str, value: object, minimum: int | None) -> None:
 
 def _method_default(config: RAGConfig, name: str, fallback: int) -> int:
     """A fallback that depends on the chosen method, else the global one."""
-    method = config.chunking if isinstance(config.chunking, str) else None
-    return METHOD_DEFAULTS.get(method or "", {}).get(name, fallback)
+    key = method_key(config.chunking, config.parent_chunking)
+    return METHOD_DEFAULTS.get(key, {}).get(name, fallback)
 
 
 def chunk_settings(config: RAGConfig) -> ChunkSettings:

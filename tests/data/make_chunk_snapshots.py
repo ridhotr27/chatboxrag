@@ -7,6 +7,9 @@ method still gives the same chunks at the old settings.
 chunks_baseline_recursive_800_80.json is the baseline for the new defaults. Regenerate
 it only on purpose, after a deliberate change to chunking:
     python tests/data/make_chunk_snapshots.py
+
+chunks_page.json holds the chunks of the page method, with whole and with split pages. The same
+command writes it.
 """
 
 import json
@@ -14,12 +17,13 @@ import runpy
 from pathlib import Path
 from typing import Any
 
-from chatboxrag.chunking import Chunk, ChunkSettings, RecursiveChunker, chunk_pdf
+from chatboxrag.chunking import Chunk, ChunkSettings, PageChunker, RecursiveChunker, chunk_pdf
 from chatboxrag.loaders import LoadedPDF, Page, load_pdf
 
 DATA = Path(__file__).parent
 LEGACY = DATA / "chunks_legacy_recursive_1400_170.json"
 BASELINE = DATA / "chunks_baseline_recursive_800_80.json"
+PAGE = DATA / "chunks_page.json"
 
 
 def snapshot_docs() -> dict[str, LoadedPDF]:
@@ -70,7 +74,18 @@ def baseline() -> dict[str, Any]:
     }
 
 
+def page_snapshot() -> dict[str, Any]:
+    """Chunks of the page method: at 3600/80 every page is whole, at 1000/80 long ones are split."""
+    return {
+        f"{size}/80": {
+            name: as_records(chunk_pdf(doc, PageChunker(ChunkSettings(chunk_size=size))))
+            for name, doc in snapshot_docs().items()
+        }
+        for size in (3600, 1000)
+    }
+
+
 if __name__ == "__main__":
-    text = json.dumps(baseline(), indent=1, ensure_ascii=False) + "\n"
-    BASELINE.write_text(text, encoding="utf-8")
-    print(f"wrote {BASELINE}")
+    for path, data in ((BASELINE, baseline()), (PAGE, page_snapshot())):
+        path.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"wrote {path}")

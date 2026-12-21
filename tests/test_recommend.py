@@ -20,13 +20,13 @@ from chatboxrag.recommend import (
     ColumnStats,
     ModelSize,
     TableStats,
-    detect_language,
     history_advice,
     is_coded,
     is_cryptic,
     model_advice,
     num_ctx_hint,
     outdated_by,
+    page_language,
     ram_rule,
     recommend_settings,
     routing_advice,
@@ -99,7 +99,7 @@ def test_parent_child_gets_a_parent_and_a_derived_child() -> None:
 def test_non_english_and_scanned_pages_warn() -> None:
     result = advise(language="id", scanned_ratio=0.5)
     text = " ".join(result.warnings)
-    assert "bge-m3" in text and "50% of the pages" in text
+    assert "50% of the pages" in text and "bge-m3" not in text  # that is embedding advice
     assert result.settings["chunk_size"] == 600  # 3 characters per token
 
 
@@ -116,12 +116,16 @@ def test_explain_returns_text_and_never_prints(capsys: pytest.CaptureFixture[str
     assert capsys.readouterr().out == ""
 
 
-def test_detect_language() -> None:
+def test_page_language() -> None:
     english = "The quick brown fox jumps over the lazy dog and the cat is on the mat. " * 10
     indonesian = "Kucing itu duduk di atas tikar dan anjing berlari ke arah pantai yang luas. " * 10
-    assert detect_language(english) == "en"
-    assert detect_language(indonesian) != "en"
-    assert detect_language("short") == "en"
+    assert page_language(english) == "en"
+    assert page_language(indonesian) == "id"
+    assert (
+        page_language("El gato duerme en la casa y el perro corre por la playa. " * 10) == "other"
+    )
+    assert page_language("the " * 49) is None  # too few words to judge
+    assert page_language("the " * 50) == "en"
 
 
 def test_one_table_of_numbers() -> None:
@@ -434,7 +438,8 @@ def test_chat_tables_advice(fake_ollama: FakeOllama, sales: Path, tmp_path: Path
         assert "chat model chooses" in result.routing_advice[0]
         text = result.explain()
         titles = [x for x in text.splitlines() if x and not x.startswith(" ")]
-        assert titles[1:-1] == ["Settings", "Model", "Tables", "Routing", "Warnings"]
+        sections = ["Settings", "Documents", "Model", "Embedding", "Tables", "Routing", "Warnings"]
+        assert titles[1:-1] == sections
         assert "pirate" not in text and "nine" not in text
 
         chat.configure(llm="ollama:qwen2:0.5b")
@@ -500,6 +505,9 @@ def test_what_may_be_applied() -> None:
 def test_outdated_by() -> None:
     assert outdated_by({"chunk_size"}, {"chunk_size", "chunk_overlap"}) == ["chunk_overlap"]
     assert outdated_by({"chunk_size", "chunk_overlap"}, {"chunk_overlap"}) == []
+    applied = {"chunk_size", "top_k", "chunk_overlap", "history_turns"}
+    assert set(outdated_by({"chunking"}, applied, new_method=True)) == applied - {"history_turns"}
+    assert outdated_by({"chunking", "top_k"}, {"top_k"}, new_method=True) == []
     assert outdated_by({"chunk_size"}, set()) == outdated_by({"top_k"}, {"chunk_overlap"}) == []
 
 

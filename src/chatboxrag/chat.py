@@ -44,6 +44,7 @@ from chatboxrag.config import (
     settings_values,
     stale_description,
 )
+from chatboxrag.docstats import document_stats
 from chatboxrag.errors import (
     ChatboxRAGError,
     ConfigError,
@@ -97,6 +98,7 @@ from chatboxrag.models import (
     build_chat_model,
     gpu_share,
     is_local,
+    is_multilingual,
     known_size,
     list_models,
     missing_message,
@@ -121,10 +123,13 @@ from chatboxrag.prompts import (
 )
 from chatboxrag.recommend import (
     HISTORY_TURNS,
+    DocumentStats,
     ModelSize,
     TableStats,
-    detect_language,
+    documents_advice,
+    embedding_advice,
     history_advice,
+    method_key,
     model_advice,
     num_ctx_hint,
     outdated_by,
@@ -172,8 +177,6 @@ _MODEL_SETTINGS = ("temperature", "num_ctx", "max_tokens", "seed", "keep_alive")
 _SIZE_SETTINGS = ("chunking", "chunk_size", "child_size", "parent_chunking")
 # Answer length for the judge: YES or NO and one short sentence.
 JUDGE_MAX_TOKENS = 80
-# Text sample used to guess the language, in characters.
-_LANGUAGE_SAMPLE = 20_000
 
 
 class _Closed:
@@ -1005,6 +1008,7 @@ class ChatboxRAG:
                 for name in set_values(config)
                 if name not in MODEL_SETTINGS
             }
+            changes.update(self._outdated(changes))
             resolved = resolve(merge_config(self._config, changes))
             chunker = make_chunker(resolved.chunking, resolved.chunk)
             name = self._target_name
@@ -1980,17 +1984,19 @@ class ChatboxRAG:
         )
 
     def recommend(self, query_style: str = "factual", *, apply: bool = False) -> Recommendation:
-        """Advice on settings, model size, history, tables and routing (rule-based, unverified).
+        """Advice on settings, documents, models, history, tables and routing (unverified rules).
 
         No model is called or loaded. The advice uses the size of the chat model, the context
-        window, the embedding model's limit, the language of the stored text, the memory of
-        this computer and what the index holds. Ollama is asked for some of it if it is
-        reachable; otherwise names and fixed values are used.
+        window, the embedding model's limit, the language and layout of the stored text, the
+        memory of this computer and what the index holds. The stored text is also cut with every
+        chunking method, without embedding it, to compare them. Ollama is asked for some of it
+        if it is reachable; otherwise names and fixed values are used.
 
         Args:
             query_style: ``"factual"`` (short answers from one place) or ``"analytical"``.
             apply: Pass the recommended ``settings`` to ``configure()``, but only those you did
-                not set yourself. The models are never changed and ``reindex()`` is never run:
+                not set yourself. The models and the chunking method are never changed
+                and ``reindex()`` is never run:
                 ``applied.needs_reindex`` and ``explain()`` say when it is needed. Calling it
                 again may replace values it applied before.
 
@@ -1999,7 +2005,13 @@ class ChatboxRAG:
         """
         checked = self._checker.check()
         status, settings = checked.llm, self._settings
-        advice = self._recommend_chunks(query_style, status, checked.server_reachable is not False)
+        tokens = self._embedding_tokens(checked.server_reachable is not False)
+        stats = document_stats(
+            self._store.stored_documents(),
+            embedding_max_tokens=tokens,
+            chunk_size=settings.chunk_size if "chunk_size" in self._user_set() else None,
+        )
+        advice = self._recommend_chunks(query_style, status, stats, tokens)
         size = known_size(self._llm_name, status.parameter_size, settings.llm_size_class)
 
         share = supported = None
@@ -2009,9 +2021,31 @@ class ChatboxRAG:
                 supported = model_context(self._url, self._llm_name)
         hint = num_ctx_hint(settings.num_ctx, supported)
         hardware = read_hardware()
+        name = self._target_name
+        named_method = isinstance(settings.chunking, str)
         advice = replace(
             advice,
             reasons=[*advice.reasons, *([hint] if hint else [])],
+            documents_advice=documents_advice(
+                stats,
+                method=self._chunker.name,
+                top_k=settings.top_k,
+                num_ctx=settings.num_ctx,
+                max_tokens=settings.max_tokens,
+                embedding_max_tokens=tokens,
+            ),
+            embedding_advice=embedding_advice(
+                name,
+                multilingual=name is not None and is_multilingual(name),
+                max_tokens=tokens,
+                embedded_chars=(
+                    embedded_size(self._chunker, settings.chunk) if named_method else None
+                ),
+                stats=stats,
+                installed=self._checker.installed,
+                ram_bytes=hardware.ram_bytes if is_local(self._url) else None,
+                gpu=share,
+            ),
             model_advice=model_advice(
                 self._model_label,
                 size,
@@ -2026,35 +2060,32 @@ class ChatboxRAG:
             advice = self._recommend_tables(advice, size, status.parameter_size)
         return self._apply_recommendation(advice) if apply else advice
 
+    def _embedding_tokens(self, reachable: bool) -> int | None:
+        """The input limit of the embedding model that is set, if known."""
+        embeddings = self._target_embeddings
+        if not isinstance(embeddings, OllamaEmbedder):
+            return None
+        tokens = embeddings.definition.max_tokens
+        if reachable:
+            with contextlib.suppress(ChatboxRAGError):  # keep the table value
+                tokens = embeddings.context_length() or tokens
+        return tokens
+
     def _recommend_chunks(
-        self, query_style: str, status: ModelStatus, reachable: bool
+        self, query_style: str, status: ModelStatus, stats: DocumentStats, tokens: int | None
     ) -> Recommendation:
         """The chunk settings for the stored documents."""
-        embeddings = self._target_embeddings
-        embedding_tokens: int | None = None
-        if isinstance(embeddings, OllamaEmbedder):
-            embedding_tokens = embeddings.definition.max_tokens
-            if reachable:
-                with contextlib.suppress(ChatboxRAGError):  # keep the table value
-                    embedding_tokens = embeddings.context_length() or embedding_tokens
-        docs = self._store.stored_documents()
-        sample = ""
-        for doc in docs:
-            for page in doc.pages:
-                if len(sample) < _LANGUAGE_SAMPLE:
-                    sample += page.text + "\n"
-        total = sum(doc.page_count for doc in docs)
-        empty = sum(doc.page_count - len(doc.pages) for doc in docs)
         return recommend_settings(
             query_style=query_style,
             size_class=status.size_class or self._size_class,
             num_ctx=self._settings.num_ctx,
             max_tokens=self._settings.max_tokens,
-            embedding_max_tokens=embedding_tokens,
-            language=detect_language(sample),
+            embedding_max_tokens=tokens,
+            language=stats.language,
             method=self._chunker.name,
+            page_parents=self._settings.chunk.parent_chunking == "page",
             parameter_size=status.parameter_size,
-            scanned_ratio=empty / total if total else 0.0,
+            scanned_ratio=stats.empty_share,
             current=self._values(),
         )
 
@@ -2279,11 +2310,21 @@ class ChatboxRAG:
         self._checker.set_model("embeddings", self._target_name)
         self._graph = self._build_graph()
 
+    def _outdated(self, changes: Mapping[str, Any]) -> dict[str, None]:
+        """Applied recommendations that go back to automatic with these changes.
+
+        An applied overlap or child size was made for the applied chunk size, and applied
+        sizes for the chunking method.
+        """
+        now = (self._config.chunking, self._config.parent_chunking)
+        after = (changes.get("chunking", now[0]), changes.get("parent_chunking", now[1]))
+        new_method = method_key(*now) != method_key(*after)
+        return dict.fromkeys(outdated_by(changes, self._recommended, new_method=new_method))
+
     def _configure(self, settings: dict[str, Any], stacklevel: int) -> ConfigChange:
         """Prepare everything that can fail, then commit it in one block."""
         changes = dict(settings)
-        # An applied overlap or child size was made for the applied chunk size.
-        changes.update(dict.fromkeys(outdated_by(settings, self._recommended)))
+        changes.update(self._outdated(settings))
         new_model = changes.pop("llm", _KEEP)
         new_embeddings = changes.pop("embeddings", _KEEP)
         old, old_chunker = self._settings, self._chunker
