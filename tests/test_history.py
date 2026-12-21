@@ -650,6 +650,72 @@ def test_a_folder_replaced_while_the_file_is_opened(
     assert questions(store, "s") == ["first", "second"]
 
 
+def io_error() -> sqlite3.OperationalError:
+    error = sqlite3.OperationalError("disk I/O error")
+    error.sqlite_errorcode = sqlite3.SQLITE_IOERR_READ
+    error.sqlite_errorname = "SQLITE_IOERR_READ"
+    return error
+
+
+@pytest.mark.parametrize("replaced", [True, False])
+def test_an_io_error_is_tried_again_only_if_the_folder_was_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replaced: bool
+) -> None:
+    home, away = tmp_path / "s", tmp_path / "away"
+    home.mkdir()
+    store = HistoryStore(home / HISTORY_FILE)
+    put(store, "s", "first")
+    connect = sqlite3.connect
+    tries: list[object] = []
+
+    def failing_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        tries.append(args[0])
+        if len(tries) > 1:
+            return connect(*args, **kwargs)
+        if replaced:
+            home.rename(away)
+            shutil.copytree(away, home)
+        raise io_error()
+
+    monkeypatch.setattr(sqlite3, "connect", failing_connect)
+    if replaced:
+        put(store, "s", "second")
+        assert len(tries) == 2 and questions(store, "s") == ["first", "second"]
+    else:
+        with pytest.raises(HistoryError, match=r"disk I/O error \(SQLITE_IOERR_READ\)"):
+            put(store, "s", "second")
+        assert len(tries) == 1 and questions(store, "s") == ["first"]
+
+
+def test_an_error_while_committing_is_never_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = HistoryStore(tmp_path / HISTORY_FILE)
+    put(store, "s", "first")
+    connect, identity = sqlite3.connect, history_module._identity
+    commits: list[str] = []
+
+    class Failing(sqlite3.Connection):
+        wrote = False
+
+        def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:
+            cursor = super().execute(sql, *args)
+            self.wrote = self.wrote or sql.startswith("INSERT INTO turns")
+            if sql == "COMMIT" and self.wrote:  # stored, but SQLite reports an error
+                commits.append(sql)
+                monkeypatch.setattr(history_module, "_identity", lambda path: (0, 0))
+                raise io_error()
+            return cursor
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, **k, factory=Failing))
+        with pytest.raises(HistoryError, match="disk I/O error"):
+            put(store, "s", "second")
+    monkeypatch.setattr(history_module, "_identity", identity)
+    assert commits == ["COMMIT"]
+    assert questions(store, "s") == ["first", "second"]  # not twice
+
+
 def test_no_database_is_opened_before_the_first_turn(chat: ChatboxRAG, tmp_path: Path) -> None:
     chat.configure(history=False)
     chat.ask("What colour are bananas?")
