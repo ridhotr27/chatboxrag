@@ -48,6 +48,14 @@ All notable changes to this project are listed here. The format follows
   says so. To keep the old model: `ChatboxRAG(llm="ollama:qwen2:0.5b")`. A small computer can use
   a smaller model such as `qwen2.5:3b`. An index saved with 0.1.0 still opens with the model it was
   saved with. The embedding model is unchanged (`nomic-embed-text`).
+- **`top_k` now defaults to 12** (it was 4) for `recursive`, `paragraph` and `paragraph_group`.
+  On 59 research papers, search found the right text for 41 of 58 questions instead of 20. Answers
+  take longer (about 6 s instead of 2 s on a mid-range GPU). `parent_child` keeps 4 and `page`
+  keeps 3. Nothing needs to be indexed again; set `top_k=4` for the old behaviour.
+- **`num_ctx` now defaults to 6144** (it was 4096), so 12 chunks and 3 earlier turns fit. With
+  `qwen2.5:7b` this uses about 260 MB more memory, at the same speed.
+- `recommend()` may advise up to 12 chunks (it was at most 4). It still advises at most 4 for
+  `parent_child` and 3 for whole pages, and fewer for small models.
 
 ## [0.1.0] - 2026-12-13
 

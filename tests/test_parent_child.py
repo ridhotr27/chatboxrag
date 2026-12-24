@@ -183,7 +183,7 @@ def test_defaults_when_only_the_method_is_chosen() -> None:
     assert chunk.parent_chunking == "recursive"
     # The other methods keep theirs.
     other = resolve(RAGConfig(chunking="paragraph"))
-    assert (other.chunk_size, other.top_k) == (800, 4)
+    assert (other.chunk_size, other.top_k) == (800, 12)
 
 
 def test_explicit_values_win() -> None:
@@ -289,13 +289,13 @@ def test_settings_ignored_by_a_chunker_object(
         ChatboxRAG(fake_llm, fake_embeddings, RAGConfig(chunking=chunker(), chunk_size=900))
 
 
-@pytest.mark.parametrize(("top_k", "warns"), [(2, False), (4, False), (6, True)])
+@pytest.mark.parametrize(("top_k", "warns"), [(2, False), (8, False), (9, True)])
 def test_context_budget_warning_at_2000(
     top_k: int, warns: bool, fake_llm: FakeChatModel, fake_embeddings: FakeEmbeddings
 ) -> None:
     config = RAGConfig(chunking="parent_child", chunk_size=2000, top_k=top_k)
-    # 4096 - 150 prompt - 256 answer = 3690 tokens; top_k x 2000 / 3 must fit.
-    assert (math.ceil(top_k * 2000 / 3) > 3690) is warns
+    # 6144 - 150 prompt - 256 answer = 5738 tokens; top_k x 2000 / 3 must fit.
+    assert (math.ceil(top_k * 2000 / 3) > 5738) is warns
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         ChatboxRAG(fake_llm, fake_embeddings, config)

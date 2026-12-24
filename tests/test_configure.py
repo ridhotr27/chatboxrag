@@ -66,7 +66,7 @@ def index_ids(chat: ChatboxRAG) -> list[str]:
 def test_get_config_has_resolved_values(chat: ChatboxRAG) -> None:
     config = chat.get_config()
     assert config["chunking"] == "recursive"
-    assert (config["chunk_size"], config["chunk_overlap"], config["top_k"]) == (800, 80, 4)
+    assert (config["chunk_size"], config["chunk_overlap"], config["top_k"]) == (800, 80, 12)
     assert (config["child_size"], config["child_overlap"]) == (300, 30)
     assert config["chunker"] == {
         "name": "recursive",
@@ -75,7 +75,7 @@ def test_get_config_has_resolved_values(chat: ChatboxRAG) -> None:
     assert config["llm"] == "<FakeChatModel object>"
     assert config["embeddings"] == "<FakeEmbeddings object>"
     assert config["llm_size_class"] == "small"
-    assert (config["num_ctx"], config["max_tokens"], config["keep_alive"]) == (4096, 256, 1800)
+    assert (config["num_ctx"], config["max_tokens"], config["keep_alive"]) == (6144, 256, 1800)
     # None only where None is meant.
     nones = {name for name, value in config.items() if value is None}
     assert nones == {"min_score", "seed", "prompt_template"}
@@ -103,7 +103,7 @@ def test_get_config_is_a_copy_and_reads_the_live_prompt(chat: ChatboxRAG) -> Non
     config["top_k"] = 99
     config["chunker"]["settings"]["chunk_size"] = 1
     config["prompt_rules"].append("x")
-    assert chat.get_config()["top_k"] == 4
+    assert chat.get_config()["top_k"] == 12
     assert chat.get_config()["chunker"]["settings"]["chunk_size"] == 800
     assert chat.list_prompts() == {1: "Be brief."}
 
@@ -138,7 +138,7 @@ def test_show_config_marks_changes_and_stale_index(
     line = next(line for line in out.splitlines() if line.strip().startswith("chunk_size"))
     assert "*" in line and "(default 800)" in line
     top_k = next(line for line in out.splitlines() if line.strip().startswith("top_k"))
-    assert "(default 4)" in top_k
+    assert "(default 12)" in top_k
     assert "built with: chunking='recursive' chunk_size=800" in out
 
 
@@ -157,7 +157,7 @@ def test_show_config_empty_index_and_min_score(
 def test_configure_changes_only_what_is_passed(filled: ChatboxRAG) -> None:
     before = filled.get_config()
     change = filled.configure(top_k=2, seed=7)
-    assert change.changed == {"top_k": (4, 2), "seed": (None, 7)}
+    assert change.changed == {"top_k": (12, 2), "seed": (None, 7)}
     assert change.needs_reindex is False
     after = filled.get_config()
     assert {k: v for k, v in after.items() if before[k] != v} == {"top_k": 2, "seed": 7}
@@ -168,7 +168,7 @@ def test_configure_none_goes_back_to_automatic(chat: ChatboxRAG) -> None:
     assert chat.get_config()["chunk_overlap"] == 30
     chat.configure(top_k=None, chunk_size=None)
     config = chat.get_config()
-    assert (config["top_k"], config["chunk_size"], config["chunk_overlap"]) == (4, 800, 80)
+    assert (config["top_k"], config["chunk_size"], config["chunk_overlap"]) == (12, 800, 80)
 
 
 def test_unset_values_follow_the_method(chat: ChatboxRAG) -> None:
@@ -234,8 +234,8 @@ def test_no_warning_when_everything_applies(chat: ChatboxRAG) -> None:
 
 
 def test_configure_budget_warning(chat: ChatboxRAG) -> None:
-    with pytest.warns(UserWarning, match=r"top_k \(20\)"):
-        chat.configure(top_k=20)
+    with pytest.warns(UserWarning, match=r"top_k \(30\)"):
+        chat.configure(top_k=30)
 
 
 def test_configure_warns_at_the_callers_line(chat: ChatboxRAG) -> None:

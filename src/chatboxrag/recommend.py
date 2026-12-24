@@ -32,9 +32,11 @@ MIN_CHUNK_CHARS = 200
 GROUP_SIZE = 2
 OVERLAP_PARAGRAPHS = 0
 OVERLAP_SENTENCES = 1
-TOP_K = 4
+TOP_K = 12  # slice 18b-2: search correct 20 -> 41 of 58 against top_k 4 (pdfQA, nomic)
 TEMPERATURE = 0.0
-NUM_CTX = 4096
+# 12 chunks of 800 characters + 3 history turns + prompt + answer is about 4,875 tokens (at 3
+# characters per token); 6144 leaves a margin of over 10%.
+NUM_CTX = 6144
 MAX_TOKENS = 256
 KEEP_ALIVE = 1800  # seconds
 HISTORY = False  # questions and answers are stored only when the user asks for it
@@ -59,8 +61,7 @@ CHILD_OVERLAP = 40  # child overlap fallback is about 10% of child_size, at most
 PARENT_CHUNKING = "recursive"
 
 # page, and parent_child with whole pages as parents. 3 chunks of 3,600 characters are about
-# 3,600 tokens: the most that fits the default num_ctx. That is 1,200 tokens per chunk, below
-# the 2,048 of nomic-embed-text.
+# 3,600 tokens, 1,200 per chunk: below the 2,048 of nomic-embed-text.
 PAGE_CHUNK_SIZE = 3600  # a longer page is split
 PAGE_TOP_K = 3
 
@@ -72,7 +73,7 @@ UNKNOWN_EMBEDDING_TOKENS = 512  # assumed when the embedding context is not know
 PROMPT_OVERHEAD = 150  # tokens kept for the prompt's own text
 SIZE_CAP_TOKENS: Mapping[str, int] = {"tiny": 1200, "small": 2000, "medium": 3000, "large": 4000}
 MIN_TOP_K = 2
-MAX_TOP_K = 4
+MAX_TOP_K = 12  # slice 18b-2: more chunks helped a 7B model (was 4)
 OVERLAP_FRACTION = 0.10
 MIN_OVERLAP_TOKENS = 128  # below this chunk size no overlap is recommended
 CHARS_PER_TOKEN_EN = 4  # used to turn the recommended tokens into characters
@@ -310,7 +311,8 @@ def recommend_settings(
     if chunk > budget // 2:
         chunk = max(budget // 2, 1)
         reasons.append(f"chunk lowered to {chunk} tokens so that at least 2 chunks fit")
-    most = PAGE_TOP_K if whole_pages else MAX_TOP_K
+    # Only recursive chunks were tested with more than 4 (parents and pages keep their defaults).
+    most = PAGE_TOP_K if whole_pages else PARENT_TOP_K if method == "parent_child" else MAX_TOP_K
     top_k = min(max(budget // chunk, MIN_TOP_K), most)
     reasons.append(f"top_k {top_k}: budget // chunk, kept between {MIN_TOP_K} and {most}")
     overlap = 0 if chunk < MIN_OVERLAP_TOKENS else round(chunk * OVERLAP_FRACTION)

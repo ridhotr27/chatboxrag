@@ -285,7 +285,7 @@ def test_default_models_follow_the_spec(monkeypatch: pytest.MonkeyPatch) -> None
     assert (llm.model, llm.temperature, llm.num_ctx, llm.num_predict, llm.keep_alive) == (
         "qwen2.5:7b",
         0,
-        4096,
+        6144,
         256,
         1800,
     )
@@ -293,7 +293,7 @@ def test_default_models_follow_the_spec(monkeypatch: pytest.MonkeyPatch) -> None
     assert llm.reasoning is False  # thinking models would spend max_tokens on thinking
     assert isinstance(embeddings, OllamaEmbedder)
     assert (embeddings.model, embeddings.keep_alive) == ("nomic-embed-text", 1800)
-    assert (built["top_k"], built["min_score"]) == (4, None)
+    assert (built["top_k"], built["min_score"]) == (12, None)
 
 
 def test_default_chunking_follows_the_spec(

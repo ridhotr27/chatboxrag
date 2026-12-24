@@ -160,7 +160,7 @@ The defaults work without any setup. To change something, set it when you start 
 ```python
 from chatboxrag import ChatboxRAG, RAGConfig
 
-rag = ChatboxRAG(config=RAGConfig(chunk_size=800, top_k=4))
+rag = ChatboxRAG(config=RAGConfig(chunk_size=800, top_k=12))
 rag.add("report.pdf")
 rag.show_config()
 ```
@@ -184,7 +184,7 @@ Chunking
   parent_chunking    'recursive'  (not used by this method)
 
 Retrieval
-  top_k              4
+  top_k              12
   min_score          off
 
 Models
@@ -192,7 +192,7 @@ Models
   embeddings         ollama:nomic-embed-text
   llm_size_class     'medium'  (estimated from the name unless set)
   temperature        0.0
-  num_ctx            4096
+  num_ctx            6144
   max_tokens         256
   seed               None
   keep_alive         1800
@@ -214,7 +214,7 @@ print(rag.get_config()["top_k"])
 ```
 
 ```text
-4
+12
 ```
 
 Change a setting at any time. Invalid values change nothing:
@@ -224,19 +224,19 @@ print(rag.configure(top_k=3))
 ```
 
 ```text
-ConfigChange(changed={'top_k': (4, 3)}, needs_reindex=False)
+ConfigChange(changed={'top_k': (12, 3)}, needs_reindex=False)
 ```
 
 | Setting | Default | What it does |
 |---|---|---|
 | `chunk_size` / `chunk_overlap` | 800 / 80 | Size of the text pieces that are searched |
-| `top_k` | 4 | How many pieces the model reads |
+| `top_k` | 12 | How many pieces the model reads |
 | `temperature` | 0 | Higher gives more varied answers |
 | `max_tokens` | 256 | Longest answer |
-| `num_ctx` | 4096 | Context window of the model |
+| `num_ctx` | 6144 | Context window of the model |
 | `chunking` | `recursive` | Also `paragraph`, `paragraph_group`, `page`, `parent_child` |
 
-`chunking="page"` makes one chunk per page. A page longer than `chunk_size` is split inside the page, and pages are never joined. Its own defaults are `chunk_size` 3600 and `top_k` 3, the most that fits the default `num_ctx`; `parent_child` with `parent_chunking="page"` has the same. Raise `num_ctx` before you raise them, or when history is on.
+`chunking="page"` makes one chunk per page. A page longer than `chunk_size` is split inside the page, and pages are never joined. Its own defaults are `chunk_size` 3600 and `top_k` 3; `parent_child` with `parent_chunking="page"` has the same, and other `parent_child` setups use `top_k` 4. Raise `num_ctx` before you raise them.
 
 ### Rebuild the index
 
@@ -274,9 +274,8 @@ For example, with history on, 14 PDFs and one table:
 Recommendation (rule-based, unverified)
 Settings
   chunk_size = 3200  (in use: 800)
-  top_k = 3  (in use: 4)
+  top_k = 3  (in use: 12)
   chunk_overlap = 320  (in use: 80)
-  history_turns = 1  (in use: 3)
   - analytical questions: about 800 tokens per chunk
   ...
 Documents
@@ -296,7 +295,7 @@ Embedding
   - ollama:nomic-embed-text fits: the text is 99% English, chunks have up to 267 tokens, its limit is 2048
   ...
 History
-  - history_turns 3 does not fit; use 1: about 423 tokens per turn (assumed), 490 tokens free = num_ctx 4096 - 150 prompt - 256 answer - 3200 for 3 chunks
+  - history_turns 3 fits: about 423 tokens per turn (assumed), 2538 tokens free = num_ctx 6144 - 150 prompt - 256 answer - 3200 for 3 chunks
 Tables
   - table sales: status looks like a code (whole numbers or text of at most 3 characters, 10 or fewer different values): say what each code means with describe_table('sales', columns={...})
   - table sales: the name disc_pct is hard to understand: describe it in the same way
@@ -350,9 +349,9 @@ These are the five settings with the most correct answers, with the default sear
 | 3. `bge-m3`, recursive 800, 12 * | 81% | 40% | 6 of 9 | 9.1 s | 0.29 s |
 | 4. `bge-m3`, recursive 800, 8 | 69% | 38% | 6 of 9 | 5.6 s | 0.29 s |
 | 5. `bge-m3`, `parent_child`, 8 | 69% | 31% | 8 of 9 | 5.4 s | 0.60 s |
-| Default: `nomic-embed-text`, recursive 800, 4 | 34% | 24% | 7 of 9 | 1.4 s | 0.11 s |
+| Old default: `nomic-embed-text`, recursive 800, 4 | 34% | 24% | 7 of 9 | 1.4 s | 0.11 s |
 
-\* Run with `num_ctx=8192`; the others used the default 4096.
+\* Run with `num_ctx=8192`; the others used `num_ctx=4096`, the old default.
 \*\* The test added the instruction with a custom embeddings object. ChatboxRAG now sends it itself for `qwen3-embedding`; number 1 was measured without it.
 
 - **Search correct:** a retrieved chunk holds the text that proves the answer (58 questions).
@@ -369,7 +368,9 @@ rag = ChatboxRAG(llm="ollama:qwen2.5:7b", embeddings="ollama:bge-m3", config=RAG
 rag.add("report.pdf")
 ```
 
-Compared with the default, answers take longer, indexing is about 2.6x slower, and in this test the model guessed more often when the document had no answer. If you want to keep `nomic-embed-text`, `top_k=8` alone raised search correct to 62% and answer correct to 29%.
+Compared with the old default, answers take longer, indexing is about 2.6x slower, and in this test the model guessed more often when the document had no answer.
+
+**The default is now `top_k` 12** with `nomic-embed-text` and recursive 800. In a second test on the same papers it raised search correct from 34% to 71% (20 to 41 of 58), more than any page-based chunking we tried. On 33 questions the answers went from 4 to 13 correct by our hand check, or from 4 to 5 by the model that judged them, which rejected many right answers. Answers take longer: about 6 s instead of 2 s. To keep the old speed, set `top_k=4`; nothing needs to be indexed again.
 
 Each question was searched within its own paper, as with `rag.ask(question, files="report.pdf")`. Searching all 59 papers at once found the right text much less often. This is one small test on one kind of document, so check the settings with your own questions.
 
