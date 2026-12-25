@@ -372,6 +372,101 @@ class DocumentSummary:
 
 
 @dataclass(frozen=True)
+class EmbeddingScore:
+    """One embedding model in ``recommend(test_embeddings=True)``.
+
+    Attributes:
+        model: ``"ollama:<name>"``, or a description of a ready-made embeddings object.
+        in_use: Whether it is the embedding model that is set now.
+        hit_at_1: Questions whose own passage came first.
+        hit_at_k: Questions whose own passage was among the first ``k``.
+        k: The ``top_k`` used.
+        questions: Questions searched (the same for every model).
+        seconds: Time to embed the test chunks and search the questions.
+        close_to: Rank (from 1) of the model above it when both gaps are at most about 10%
+            of the questions (the test exaggerates differences); ``None`` otherwise.
+    """
+
+    model: str
+    in_use: bool
+    hit_at_1: int
+    hit_at_k: int
+    k: int
+    questions: int
+    seconds: float
+    close_to: int | None = None
+
+
+@dataclass(frozen=True)
+class EmbeddingTest:
+    """The result of ``recommend(test_embeddings=True)`` (experimental).
+
+    The questions were written by the chat model from the user's own text, so they are
+    easier than real ones: use the ranking, not the absolute numbers.
+
+    Attributes:
+        scores: The models, best first (only meaningful when ``ranked``).
+        questions: The questions used, with the file and page of their passage, for
+            inspection. They come from document text: treat them as untrusted.
+        passages: Passages that a question was asked for.
+        dropped: Questions left out, by reason (``"empty"``, ``"too long"``, ``"refusal"``,
+            ``"copied"``, ``"wrong language"``).
+        word_overlap: Average share of a kept question's words found in its passage.
+        index_chunks: Chunks each model searched: the passages and the others.
+        chat_model: The model that wrote the questions.
+        chunking: The chunking used, such as ``"recursive, chunk_size 800"``.
+        ranked: ``False`` when too few questions were left to rank the models.
+        close_margin: The largest gap, in questions, reported as close.
+    """
+
+    scores: list[EmbeddingScore]
+    questions: list[tuple[str, str, int]]
+    passages: int
+    dropped: dict[str, int]
+    word_overlap: float
+    index_chunks: int
+    chat_model: str
+    chunking: str
+    ranked: bool
+    close_margin: int = 2
+
+    def lines(self) -> list[str]:
+        """The lines of the "Embedding test" section; never document text or questions."""
+        used = len(self.questions)
+        why = ", ".join(f"{count} {reason}" for reason, count in self.dropped.items() if count)
+        out = [
+            f"{used} questions written by {self.chat_model} from {self.passages} passages; "
+            f"{sum(self.dropped.values())} dropped{f' ({why})' if why else ''}; word overlap "
+            f"with the passage {self.word_overlap:.0%} on average",
+            f"each model searched {self.index_chunks} chunks: the {self.passages} passages and "
+            f"{self.index_chunks - self.passages} others (chunking {self.chunking})",
+        ]
+        if not self.ranked:
+            out.append(
+                f"only {used} usable questions, too few to rank the models; try a larger "
+                "sample or a bigger chat model"
+            )
+            return out
+        for rank, score in enumerate(self.scores, 1):
+            k = score.k
+            text = (
+                f"{rank}. {score.model}{' (in use)' if score.in_use else ''}: hit@1 "
+                f"{score.hit_at_1} of {score.questions}, hit@{k} {score.hit_at_k} of "
+                f"{score.questions}, {score.seconds:.0f} s"
+            )
+            if score.close_to is not None:
+                text += f"; close to {score.close_to}"
+            out.append(text)
+        out += [
+            f"ranked by hit@k, then hit@1, then time; gaps of up to {self.close_margin} questions "
+            "(about 10%) are close, because this test exaggerates differences",
+            "confirm with compare() on a few real questions before changing; a new embedding "
+            "model needs reindex()",
+        ]
+        return out
+
+
+@dataclass(frozen=True)
 class Recommendation:
     """Rule-based settings advice from ``ChatboxRAG.recommend()``.
 
@@ -396,6 +491,8 @@ class Recommendation:
         applied: What ``apply=True`` changed; ``None`` without it.
         skipped: With ``apply=True``: recommended settings that were left alone, with the value
             in use and the reason.
+        embedding_test: With ``test_embeddings=True``: the embedding models ranked on
+            questions written from your text; ``None`` otherwise. It is never applied.
     """
 
     settings: dict[str, int]
@@ -410,6 +507,7 @@ class Recommendation:
     embedding_advice: list[str] = field(default_factory=list)
     applied: ConfigChange | None = None
     skipped: list[str] = field(default_factory=list)
+    embedding_test: EmbeddingTest | None = None
 
     def explain(self) -> str:
         """Readable text: the settings with their reasons, then the other advice.
@@ -429,6 +527,11 @@ class Recommendation:
             ("Documents", self.documents_advice),
             ("Model", [self.model_advice] if self.model_advice else []),
             ("Embedding", self.embedding_advice),
+            (
+                "Embedding test (experimental; synthetic questions: use the ranking, not the "
+                "absolute numbers)",
+                self.embedding_test.lines() if self.embedding_test else [],
+            ),
             ("History", self.history_advice),
             ("Tables", self.tables_advice),
             ("Routing", self.routing_advice),
