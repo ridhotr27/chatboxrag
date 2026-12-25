@@ -337,7 +337,7 @@ def test_a_default_import_is_silent(exported: Path) -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         receiver.import_file(exported)
-    assert receiver.list_prompts() == {} and receiver.get_config()["top_k"] == 4
+    assert receiver.list_prompts() == {} and receiver.get_config()["top_k"] == 12
 
 
 def test_invalid_rules_or_settings_in_a_file_change_nothing(

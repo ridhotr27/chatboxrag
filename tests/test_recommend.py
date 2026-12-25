@@ -43,8 +43,8 @@ SEVEN = ModelSize("7.6B", 7.6, "medium")
 def advise(**changes: Any) -> Recommendation:
     args: dict[str, Any] = {
         "query_style": "factual",
-        "size_class": "small",
-        "num_ctx": 4096,
+        "size_class": "medium",
+        "num_ctx": 6144,
         "max_tokens": 256,
         "embedding_max_tokens": 2048,
     }
@@ -53,9 +53,19 @@ def advise(**changes: Any) -> Recommendation:
 
 
 def test_worked_example_matches_the_defaults() -> None:
+    """The default setup: a 7B model, num_ctx 6144, nomic-embed-text, factual, English."""
     result = advise()
-    assert result.settings == {"chunk_size": 800, "top_k": 4, "chunk_overlap": 80}
-    assert (rec.CHUNK_SIZE, rec.TOP_K, rec.MAX_DEFAULT_OVERLAP) == (800, 4, 80)
+    assert result.settings == {"chunk_size": 800, "top_k": 12, "chunk_overlap": 80}
+    assert (rec.CHUNK_SIZE, rec.TOP_K, rec.MAX_DEFAULT_OVERLAP) == (800, 12, 80)
+    assert "top_k 12: budget // chunk, kept between 2 and 12" in result.reasons
+    assert advise(num_ctx=4096).settings["top_k"] == 12
+
+
+def test_smaller_models_get_fewer_chunks() -> None:
+    # budget // 200 tokens: tiny 1200 -> 6, small 2000 -> 10, large 4000 -> 20, kept at 12
+    got = {size: advise(size_class=size).settings["top_k"] for size in ("tiny", "small", "large")}
+    assert got == {"tiny": 6, "small": 10, "large": 12}
+    assert advise(num_ctx=800).settings["top_k"] == 2  # 394 tokens left: at least 2 chunks
 
 
 def test_analytical_questions_get_bigger_chunks() -> None:
@@ -147,7 +157,7 @@ def test_chat_recommend_uses_the_model_and_the_documents(
     assert any("demo quality" in w for w in result.warnings)  # qwen2:0.5b is tiny
     assert result.settings["chunk_size"] == 800
     chat.configure(**result.settings)  # advice is applied by the user
-    assert chat.get_config()["top_k"] == 4
+    assert chat.get_config()["top_k"] == 6  # a tiny model: 1200 // 200
     assert chat.recommend("analytical").settings["chunk_size"] > 800
 
 
@@ -253,7 +263,7 @@ def test_num_ctx_hint(fake_ollama: FakeOllama) -> None:
     assert "supports 32768" in str(num_ctx_hint(4096, 32768))
     fake_ollama.context_length = 32768
     result = ChatboxRAG().recommend(apply=True)
-    assert any("num_ctx=8192" in r and "slower" in r for r in result.reasons)
+    assert any("num_ctx=12288" in r and "slower" in r for r in result.reasons)
     assert "num_ctx" not in result.settings
     chosen = ChatboxRAG(config=RAGConfig(num_ctx=4096)).recommend()  # the user's own choice
     assert not any("supports" in r for r in chosen.reasons)
@@ -320,16 +330,17 @@ def test_tiny_model_and_rewriting() -> None:
     assert all(x.startswith("when history is on: ") for x in turns(history_on=False, tiny=True)[0])
 
 
+@pytest.mark.filterwarnings("ignore:top_k \\(12\\) x chunk_size")  # 12 chunks + 3 turns > 4096
 def test_chat_history_advice() -> None:
     def chat(**config: Any) -> ChatboxRAG:
         return ChatboxRAG(config=RAGConfig(**config))
 
     assert chat().recommend().history_advice == []
     assert "when history is on" in chat(history_turns=2).recommend().history_advice[0]
-    rag = chat(history=True)
+    rag = chat(history=True, num_ctx=4096)
     result = rag.recommend("analytical")
     assert result.settings["history_turns"] == 1 and "(assumed)" in result.history_advice[0]
-    assert "history_turns" not in rag.recommend().settings  # 3 fits and is in use
+    assert "history_turns" not in chat(history=True).recommend().settings  # 3 fits and is in use
     rag._history.add_session("a" * 32)
     rag._history.add_turn(
         "a" * 32,
@@ -548,13 +559,16 @@ def test_apply_with_nothing_to_change() -> None:
     assert chat._config.chunk_size is None  # still automatic
 
 
+@pytest.mark.filterwarnings("ignore:top_k \\(12\\) x chunk_size")  # 12 chunks + 3 turns > 4096
 def test_apply_again_and_the_user_takes_over() -> None:
-    chat = make(history=True)
+    chat = make(history=True, num_ctx=4096)
     chat.recommend("analytical", apply=True)
-    assert (chat.get_config()["chunk_size"], chat.get_config()["history_turns"]) == (3200, 1)
+    config = chat.get_config()
+    assert (config["chunk_size"], config["top_k"], config["history_turns"]) == (3200, 3, 1)
     result = chat.recommend("factual", apply=True)  # may replace what it applied
     assert result.skipped == []
-    assert (chat.get_config()["chunk_size"], chat.get_config()["history_turns"]) == (800, 3)
+    config = chat.get_config()
+    assert (config["chunk_size"], config["top_k"], config["history_turns"]) == (800, 12, 1)
 
     chat.recommend("analytical", apply=True)
     chat.configure(chunk_size=300)  # the applied overlap of 320 must not get in the way

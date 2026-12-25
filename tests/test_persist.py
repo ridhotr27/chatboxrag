@@ -237,7 +237,7 @@ def test_everything_works_after_load(
     loaded.show_config()
     shown = capsys.readouterr().out
     assert "status: up to date" in shown and "documents: 1" in shown
-    assert loaded.get_config()["top_k"] == 4
+    assert loaded.get_config()["top_k"] == 12
     other = tmp_path / "other.pdf"
     make_pdf([["Cats purr softly on sofas all day long."]]).write(other)
     loaded.add(other)

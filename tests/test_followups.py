@@ -429,14 +429,14 @@ def test_history_counts_in_the_context_budget() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         chat = make_chat(None)  # the defaults fit
-        chat.configure(history_turns=6)  # 1067 + 6 x 423 = 3605 of 3690
-    with pytest.warns(UserWarning, match=r"plus history_turns \(7\) is about 4028 tokens"):
+        chat.configure(history_turns=6)  # 3200 + 6 x 423 = 5738 of 5738
+    with pytest.warns(UserWarning, match=r"plus history_turns \(7\) is about 6161 tokens"):
         chat.configure(history_turns=7)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         ChatboxRAG(FakeChatModel(), FakeEmbeddings(), RAGConfig(history_turns=20))  # history off
     with pytest.warns(UserWarning, match="lower top_k or chunk_size, or raise num_ctx"):
-        ChatboxRAG(FakeChatModel(), FakeEmbeddings(), RAGConfig(top_k=14))
+        ChatboxRAG(FakeChatModel(), FakeEmbeddings(), RAGConfig(top_k=22))
 
 
 # --- .rag files ---------------------------------------------------------------------------

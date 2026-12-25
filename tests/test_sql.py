@@ -32,6 +32,7 @@ from chatboxrag import (  # noqa: E402
 )
 from chatboxrag import sql as sql_module  # noqa: E402
 from chatboxrag.prompts import REWRITE_RULE, estimate_tokens  # noqa: E402
+from chatboxrag.recommend import NUM_CTX  # noqa: E402
 from chatboxrag.sql import (  # noqa: E402
     NO_ROWS_TEXT,
     NO_VALUE_TEXT,
@@ -532,11 +533,11 @@ def test_long_cells_are_cut(make: Make) -> None:
 def test_the_sql_prompt_fits_num_ctx(make: Make) -> None:
     chat, model = make(*["SELECT count(*) FROM sales"] * 2)
     ask(chat)
-    chat.configure(max_tokens=4096 - estimate_tokens(model.asked[0]) + 1)
+    chat.configure(max_tokens=NUM_CTX - estimate_tokens(model.asked[0]) + 1)
     with pytest.warns(UserWarning, match="sample rows of the tables do not fit"):
         ask(chat)
     assert "Sample rows" in model.asked[0] and "Sample rows" not in model.asked[1]
-    chat.configure(max_tokens=4050, table_sample_rows=0)
+    chat.configure(max_tokens=NUM_CTX - 46, table_sample_rows=0)
     with pytest.raises(ConfigError, match="raise num_ctx"):
         ask(chat)
 

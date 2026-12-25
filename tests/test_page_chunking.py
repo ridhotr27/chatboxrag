@@ -133,7 +133,13 @@ def test_defaults() -> None:
 
 @pytest.mark.parametrize(
     ("settings", "warns"),
-    [({}, False), ({"top_k": 4}, True), ({"chunk_size": 4700}, True), ({"history": True}, True)],
+    [
+        ({}, False),
+        ({"history": True}, False),  # 3600 + 3 x 423 of 5738 tokens
+        ({"top_k": 5}, True),
+        ({"chunk_size": 5800}, True),
+        ({"history": True, "top_k": 4}, True),
+    ],
 )
 def test_context_budget(settings: dict[str, Any], warns: bool) -> None:
     with warnings.catch_warnings(record=True) as caught:
