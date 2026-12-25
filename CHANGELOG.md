@@ -34,6 +34,12 @@ All notable changes to this project are listed here. The format follows
   It says which method to test with `compare()`, and whether another embedding model suits the
   language or length of the text. New fields: `documents_advice` and `embedding_advice`. This is
   advice only and is never applied.
+- `recommend(test_embeddings=True)` (experimental) ranks the installed embedding models on your
+  own documents, without written questions. The chat model writes questions from a sample of passages, and each
+  model searches the same small index for them. The result is in `embedding_test` (new types
+  `EmbeddingTest` and `EmbeddingScore`). It takes a few minutes, never changes your index or
+  models, and never downloads a model. Options: `candidates`, `sample` and `progress`. The test
+  makes differences look bigger than they are, so gaps of up to about 10% are shown as close.
 - `recommend(apply=True)` applies the recommended settings that you did not set yourself. It never
   changes the models and never runs `reindex()`. `Recommendation` has the new fields
   `model_advice`, `history_advice`, `tables_advice`, `routing_advice`, `applied` and `skipped`.

@@ -336,6 +336,43 @@ print(advice.skipped)
 - `reindex()` is never run for you. If the index is out of date, `explain()` says so.
 - Calling it again may replace values that it applied before.
 
+### Test embedding models on your own documents (experimental)
+
+`recommend()` only uses rules. To see which installed embedding model finds your text best, without writing any questions:
+
+```python
+advice = rag.recommend(test_embeddings=True, progress=True)
+print(advice.explain())
+```
+
+- **What it does:**
+  - Your chat model writes one question for each of 30 passages of your documents.
+  - Each embedding model then searches the same small index of about 530 chunks (those passages plus 500 others) for them.
+  - The score counts how often a question finds its own passage: first (hit@1) or among the first `top_k` (hit@k).
+- **When to use it:**
+  - before you change the embedding model;
+  - when your documents are not in English;
+  - after `recommend()` names another embedding model.
+- **Which models:** the one in use, plus up to 3 installed ones that `recommend()` would name. Choose others with `candidates=["ollama:bge-m3"]`. Only installed models are used; nothing is downloaded.
+- **How long it takes:** a few minutes on a GPU, several times longer on a CPU. `progress=True` shows an estimate before it starts.
+- **What it changes:** nothing. Your index, settings and models stay as they are, also with `apply=True`.
+- **What it needs:** a chat model of about 7B. A tiny model is refused, because its questions would be poor.
+
+This test is experimental. The questions come from the passages themselves, so they are easier than real questions, and the test makes differences between models look bigger than they are: gaps of up to about 10% of the questions are shown as "close". Use the ranking, not the numbers, and confirm a change with `compare()` on a few real questions. For example:
+
+```text
+Embedding test (experimental; synthetic questions: use the ranking, not the absolute numbers)
+  - 28 questions written by ollama:qwen2.5:7b from 30 passages; 2 dropped (1 refusal, 1 copied); word overlap with the passage 38% on average
+  - each model searched 530 chunks: the 30 passages and 500 others (chunking recursive, chunk_size 800)
+  1. ollama:bge-m3: hit@1 22 of 28, hit@12 27 of 28, 31 s
+  2. ollama:nomic-embed-text (in use): hit@1 21 of 28, hit@12 27 of 28, 9 s; close to 1
+  3. ollama:qwen3-embedding:0.6b: hit@1 17 of 28, hit@12 26 of 28, 34 s
+  - ranked by hit@k, then hit@1, then time; gaps of up to 3 questions (about 10%) are close, because this test exaggerates differences
+  - confirm with compare() on a few real questions before changing; a new embedding model needs reindex()
+```
+
+`explain()` never shows your text or the questions; `advice.embedding_test.questions` lists the questions with their file and page.
+
 ## Choosing settings
 
 The defaults are tuned for a quick start. We tested a few settings on 59 research papers ([pdfQA](https://huggingface.co/datasets/pdfqa/pdfQA-Benchmark), AI and language-processing papers) with the answer model `qwen2.5:7b`:

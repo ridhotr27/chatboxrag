@@ -45,6 +45,7 @@ from chatboxrag.config import (
     stale_description,
 )
 from chatboxrag.docstats import document_stats
+from chatboxrag.embedtest import Candidate, StderrTestProgress, run_embedding_test
 from chatboxrag.errors import (
     ChatboxRAGError,
     ConfigError,
@@ -122,11 +123,16 @@ from chatboxrag.prompts import (
     warn_if_large,
 )
 from chatboxrag.recommend import (
+    EMBED_TEST_SAMPLE,
     HISTORY_TURNS,
+    MAX_EMBED_TEST_SAMPLE,
+    MIN_EMBED_TEST_SAMPLE,
+    QUESTION_MAX_TOKENS,
     DocumentStats,
     ModelSize,
     TableStats,
     documents_advice,
+    embed_test_candidates,
     embedding_advice,
     history_advice,
     method_key,
@@ -155,6 +161,7 @@ from chatboxrag.types import (
     CompareReport,
     ConfigChange,
     DocumentSummary,
+    EmbeddingTest,
     EvalReport,
     ModelStatus,
     Recommendation,
@@ -1983,7 +1990,16 @@ class ChatboxRAG:
             else None,
         )
 
-    def recommend(self, query_style: str = "factual", *, apply: bool = False) -> Recommendation:
+    def recommend(
+        self,
+        query_style: str = "factual",
+        *,
+        apply: bool = False,
+        test_embeddings: bool = False,
+        candidates: Sequence[str] | None = None,
+        sample: int = EMBED_TEST_SAMPLE,
+        progress: Progress = None,
+    ) -> Recommendation:
         """Advice on settings, documents, models, history, tables and routing (unverified rules).
 
         No model is called or loaded. The advice uses the size of the chat model, the context
@@ -1998,11 +2014,38 @@ class ChatboxRAG:
                 not set yourself. The models and the chunking method are never changed
                 and ``reindex()`` is never run:
                 ``applied.needs_reindex`` and ``explain()`` say when it is needed. Calling it
-                again may replace values it applied before.
+                again may replace values it applied before. The embedding test never
+                changes the embedding model.
+            test_embeddings: Experimental. Also rank embedding models on your documents (about
+                a minute per model on a GPU). The chat model writes one question for each of
+                ``sample`` passages, and every model searches the same small index for them.
+                The result is in ``embedding_test``; your index, settings and models are not
+                changed. The questions are easier than real ones: use the ranking, then
+                confirm with ``compare()``.
+            candidates: Embedding models to test, such as ``["ollama:bge-m3"]``; the one in
+                use is always tested. ``None``: the installed models that the embedding
+                advice would name (at most 3). Only installed models; none is downloaded.
+            sample: Passages to write questions for, 5 to 200.
+            progress: For the embedding test: ``True`` prints the plan, an estimate and
+                progress to stderr. A function ``f(done, total)`` gets ``(0, total)`` before
+                any work; if it raises, the test stops and its indexes are deleted.
 
         Raises:
-            ConfigError: ``query_style`` is not one of the two styles.
+            ConfigError: ``query_style`` is not one of the two styles, an embedding-test
+                argument is given without ``test_embeddings=True`` or is invalid, there are
+                no stored documents to test, or the chat model is too small (tiny).
+            ModelNotInstalledError: A candidate is not installed.
+            OllamaUnreachableError: Ollama cannot be reached for the embedding test.
         """
+        if not test_embeddings and (
+            candidates is not None or progress not in (None, False) or sample != EMBED_TEST_SAMPLE
+        ):
+            raise ConfigError(
+                "candidates, sample and progress are for the embedding test: pass "
+                "test_embeddings=True as well."
+            )
+        if test_embeddings:
+            tested = self._embed_test_setup(candidates, sample, progress)
         checked = self._checker.check()
         status, settings = checked.llm, self._settings
         tokens = self._embedding_tokens(checked.server_reachable is not False)
@@ -2058,7 +2101,96 @@ class ChatboxRAG:
         advice = self._recommend_history(advice, size, status.size_class or self._size_class)
         if self._tables.names():
             advice = self._recommend_tables(advice, size, status.parameter_size)
+        if test_embeddings:
+            names, sample, callback, printer = tested
+            ram = hardware.ram_bytes if is_local(self._url) else None
+            if names is None:
+                installed = [model.name for model in list_models(self._url)]
+                names = embed_test_candidates(name, installed, ram_bytes=ram, gpu=share)
+            advice = replace(
+                advice, embedding_test=self._embedding_test(names, sample, callback, printer)
+            )
         return self._apply_recommendation(advice) if apply else advice
+
+    def _embed_test_setup(
+        self, candidates: Sequence[str] | None, sample: int, progress: Progress
+    ) -> tuple[list[str] | None, int, Any, StderrTestProgress | None]:
+        """Check everything the embedding test needs before any work.
+
+        Returns the candidate names (``None``: chosen later from the installed models), the
+        sample size, the progress callback and the stderr printer.
+        """
+        if isinstance(sample, bool) or not isinstance(sample, int):
+            raise ConfigError(f"sample must be a whole number; got {sample!r}.")
+        if not MIN_EMBED_TEST_SAMPLE <= sample <= MAX_EMBED_TEST_SAMPLE:
+            raise ConfigError(
+                f"sample must be from {MIN_EMBED_TEST_SAMPLE} to {MAX_EMBED_TEST_SAMPLE}; "
+                f"got {sample}."
+            )
+        names = None
+        if candidates is not None:
+            if isinstance(candidates, str) or not isinstance(candidates, Sequence):
+                raise ConfigError(
+                    "candidates must be a list of model names, such as ['ollama:bge-m3']."
+                )
+            names = []
+            for candidate in candidates:
+                if not isinstance(candidate, str):
+                    raise ConfigError(f"a candidate must be a model name; got {candidate!r}.")
+                full = candidate if candidate.startswith("ollama:") else f"ollama:{candidate}"
+                names.append(parse_model_name(full))
+        printer = StderrTestProgress() if progress is True else None
+        callback = printer or make_progress(progress)
+        if self._size_class == "tiny":
+            raise ConfigError(
+                f"{self._model_label} is too small to write test questions (size class tiny): "
+                "questions written by a tiny model are too poor. Use a chat model of about 7B, "
+                "for example 'ollama:qwen2.5:7b'."
+            )
+        docs = self._store.stored_documents()
+        if not docs:
+            raise ConfigError("no documents are indexed: add() PDFs first.")
+        if {doc.file_hash for doc in self._store.documents()} - {doc.file_hash for doc in docs}:
+            raise ConfigError(
+                "some indexed documents have no stored pages, so the embedding test cannot use "
+                "them; add the PDFs again."
+            )
+        if self._llm_name is not None:
+            self._checker.require("llm")
+        for name in dict.fromkeys(names or []):
+            ModelChecker(self._url, None, name).require("embeddings")
+        return names, sample, callback, printer
+
+    def _embedding_test(
+        self,
+        names: Sequence[str],
+        sample: int,
+        progress: Any,
+        printer: StderrTestProgress | None,
+    ) -> EmbeddingTest:
+        """Run the embedding test with the current model and ``names``."""
+        current = self._target_name
+        found = {normalize(name) for name in [current] if name is not None}
+        models = [Candidate(self._target_label, current, self._target_embeddings, True)]
+        for name in names:
+            if normalize(name) in found:
+                continue
+            found.add(normalize(name))
+            ModelChecker(self._url, None, name).require("embeddings")
+            embedder = self._open_embedder(name, self._url, self._settings.keep_alive)
+            models.append(Candidate(f"ollama:{name}", name, embedder, False))
+        settings = self._settings
+        return run_embedding_test(
+            chunk_documents(self._store.stored_documents(), self._chunker),
+            models,
+            self._helper_llm(QUESTION_MAX_TOKENS),
+            chat_model=self._model_label,
+            chunking=f"{self._chunker.name}, chunk_size {settings.chunk_size}",
+            sample=sample,
+            k=settings.top_k,
+            progress=progress,
+            printer=printer,
+        )
 
     def _embedding_tokens(self, reachable: bool) -> int | None:
         """The input limit of the embedding model that is set, if known."""

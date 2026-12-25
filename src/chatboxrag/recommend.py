@@ -119,6 +119,34 @@ EMBEDDER = EmbedderChoice("bge-m3", 8192)
 SMALL_EMBEDDER = EmbedderChoice("qwen3-embedding:0.6b", 32768)
 BIG_EMBEDDER = EmbedderChoice("qwen3-embedding:4b", 32768)
 
+# --- embedding test: recommend(test_embeddings=True) ---------------------------------------
+EMBED_TEST_SAMPLE = 30  # passages a question is written for
+MIN_EMBED_TEST_SAMPLE = 5
+MAX_EMBED_TEST_SAMPLE = 200
+EMBED_TEST_DISTRACTORS = 500  # other chunks searched with them, same documents first
+EMBED_TEST_MIN_CHARS = 400  # shorter chunks get no question
+EMBED_TEST_SEED = 7
+EMBED_TEST_CANDIDATES = 3  # installed models tested besides the one in use
+QUESTION_MAX_TOKENS = 60
+QUESTION_MAX_WORDS = 40
+COPIED_RUN_WORDS = 6  # this many words in a row from the passage: copied
+COPIED_SHARE = 0.9  # or this share of its content words ...
+COPIED_MIN_WORDS = 8  # ... when it has at least this many (short questions reuse terms)
+MIN_TEST_QUESTIONS = 10  # fewer usable questions: no ranking
+# The test exaggerates differences: a gap up to this share of the questions is "close".
+CLOSE_SHARE = 0.10
+MIN_CLOSE_QUESTIONS = 2  # ... and never fewer than this many
+# For the time estimate only (measured once on an RX 6700 XT; a CPU is several times slower).
+QUESTION_SECONDS = 0.6  # measured: 0.6 s per question with qwen2.5:7b
+EMBED_SECONDS_PER_CHUNK: Mapping[str, float] = {
+    "nomic-embed-text": 0.015,
+    "bge-m3": 0.046,
+    "qwen3-embedding:0.6b": 0.054,
+    "qwen3-embedding:4b": 0.15,
+}
+UNKNOWN_EMBED_SECONDS = 0.05
+MODEL_LOAD_SECONDS = 5.0
+
 # --- size of the chat model (unverified) ---------------------------------------------------
 # Billions of parameters: below 2 is tiny, below 5 small, up to 10 medium, above that large.
 SMALL_FROM_BILLIONS = 2.0
@@ -604,10 +632,7 @@ def embedding_advice(
     name = model.casefold().removesuffix(":latest")
     label = f"ollama:{_show(model, 80)}"
     have = None if installed is None else {m.casefold().removesuffix(":latest") for m in installed}
-    memory = None if ram_bytes is None else ram_bytes / BYTES_PER_GB
-    low = memory is not None and memory < SMALL_EMBEDDER_GB
-    on_gpu = gpu is not None and gpu > GPU_MOSTLY
-    big = not low and (on_gpu or (memory is not None and memory >= BIG_EMBEDDER_GB))
+    low, big = _computer_size(ram_bytes, gpu)
 
     def show(choice: EmbedderChoice) -> str:
         if have is None:
@@ -620,8 +645,7 @@ def embedding_advice(
 
     def pick() -> EmbedderChoice | None:
         """The first installed choice with a longer input, else the first one."""
-        choices = [SMALL_EMBEDDER] if low else [EMBEDDER, SMALL_EMBEDDER]
-        choices += [BIG_EMBEDDER] if big else []
+        choices = _embedder_choices(low, big)
         fits = [c for c in choices if c.name != name and c.max_tokens > (max_tokens or 0)]
         return next((c for c in fits if have and c.name in have), fits[0] if fits else None)
 
@@ -669,6 +693,53 @@ def embedding_advice(
             f"nomic-embed-text in one test, but indexing was about 10 times slower; {after}"
         )
     return lines
+
+
+def _computer_size(ram_bytes: int | None, gpu: float | None) -> tuple[bool, bool]:
+    """Whether the computer is small (smallest model only), and whether it may run the big one."""
+    memory = None if ram_bytes is None else ram_bytes / BYTES_PER_GB
+    low = memory is not None and memory < SMALL_EMBEDDER_GB
+    on_gpu = gpu is not None and gpu > GPU_MOSTLY
+    big = not low and (on_gpu or (memory is not None and memory >= BIG_EMBEDDER_GB))
+    return low, big
+
+
+def _embedder_choices(low: bool, big: bool) -> list[EmbedderChoice]:
+    """The embedding models that may be named, in order of preference."""
+    choices = [SMALL_EMBEDDER] if low else [EMBEDDER, SMALL_EMBEDDER]
+    return choices + ([BIG_EMBEDDER] if big else [])
+
+
+def embed_test_candidates(
+    current: str | None,
+    installed: Collection[str],
+    *,
+    ram_bytes: int | None,
+    gpu: float | None = None,
+) -> list[str]:
+    """The installed models the embedding test tries besides ``current``, best guess first.
+
+    The same models and order as ``embedding_advice``, at most ``EMBED_TEST_CANDIDATES``.
+    """
+    have = {m.casefold().removesuffix(":latest") for m in installed}
+    now = None if current is None else current.casefold().removesuffix(":latest")
+    names = [c.name for c in _embedder_choices(*_computer_size(ram_bytes, gpu))]
+    return [n for n in names if n in have and n != now][:EMBED_TEST_CANDIDATES]
+
+
+def embed_test_seconds(models: Sequence[str | None], chunks: int, questions: int) -> float:
+    """A rough time for the embedding test: writing questions, then each model's index."""
+    seconds = questions * QUESTION_SECONDS
+    for model in models:
+        name = None if model is None else model.casefold().removesuffix(":latest")
+        per_chunk = EMBED_SECONDS_PER_CHUNK.get(name or "", UNKNOWN_EMBED_SECONDS)
+        seconds += MODEL_LOAD_SECONDS + per_chunk * (chunks + questions)
+    return seconds
+
+
+def close_margin(questions: int) -> int:
+    """The largest gap, in questions, that the embedding test reports as close."""
+    return max(MIN_CLOSE_QUESTIONS, round(CLOSE_SHARE * questions))
 
 
 # --- size of the chat model ----------------------------------------------------------------
